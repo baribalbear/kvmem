@@ -130,7 +130,7 @@ index ceb369877bdd92ee0d1f2f0641e73e0c83192c75..85724d7995896742008439d8cd3adb34
 +  endif()
 +endif()
 diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
-index 9a561a28b4789969ae792b88e061c833a70bcbd8..29944f9b4b564efc15420f2dc378942378c98792 100644
+index 3592fe3bdb300b58368058d9fcac0bdb44eed72b..c2aa4775eab72c57320e0bed6d0f3de12b3ffa59 100644
 --- a/src/runtime/engine/model_instance.cpp
 +++ b/src/runtime/engine/model_instance.cpp
 @@ -23,6 +23,7 @@
@@ -141,7 +141,7 @@ index 9a561a28b4789969ae792b88e061c833a70bcbd8..29944f9b4b564efc15420f2dc3789423
  #include "models/qwen3_5/expert_admission.h"
  #include "models/qwen3_5/measurement.h"
  #include "runtime/engine/host_memory.h"
-@@ -412,6 +413,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+@@ -413,6 +414,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
      if (options.kvmem.selected_tokens)
          publish_diagnostic(options.diagnostic_observer,DiagnosticLevel::Info,"KVMEM_RECALL_STRATEGY strategy=%s",
              kvmem::recall_strategy_name(options.kvmem.recall_strategy));

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from test_console_memory import console, ROOT, MIB, KV_STORAGE
 from console_memory import validate_budget_plan
+from launcher.plan import token_settings
 
 
 def budget_evidence(parameters):
@@ -29,6 +30,46 @@ class AutoBudget(unittest.TestCase):
         self.p=self.config['parameters'];self.tokens,self.report=budget_evidence(self.p)
         self.plan={'argv':['test-worker'], 'token_settings':self.tokens,'worker':{'budget_planning_version':1}}
         self.output=lambda: 'KVMEM_BUDGET_PLAN '+json.dumps(self.report)
+
+    def test_layerwise_seed_and_single_field_result(self):
+        profile = dict(available=True, current_layer_q=True, query_replay=False,
+                       position_policy='original', budget_planning_version=1)
+        config = copy.deepcopy(self.config)
+        p = config['parameters']
+        p.update(RecallStrategy='layerwise', Budget=0, SinkTokens=0, Reserve=4097, Prefill=4096)
+        p.pop('RecentTokens')
+        seed = (p['Context'] - 4096) // 64 * 64
+        tokens = token_settings('ninfer', dict(p, Budget=seed))
+        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
+        report.update(recall_strategy='layerwise', minimum_budget=4096)
+        plan = dict(self.plan, token_settings=tokens, worker={
+            'budget_planning_version': 1, 'recall_strategy_revision': 1,
+            'recall_strategies': {'layerwise': profile}})
+        original = copy.deepcopy(config)
+        with patch.object(self.c, 'inspect_model', return_value={'can_start': True}), \
+                patch.object(self.c, 'plan', return_value=plan) as make_plan, \
+                patch.object(self.c, '_run_budget_plan', return_value='KVMEM_BUDGET_PLAN ' + json.dumps(report)) as run:
+            result = self.c.adjust_budget(config)
+            self.assertEqual(make_plan.call_args.args[0]['parameters']['Budget'], seed)
+            self.assertEqual(result['changes'], {'Budget': 49152})
+            self.assertEqual(config, original)
+            profile.pop('budget_planning_version')
+            with self.assertRaisesRegex(ValueError, 'support layerwise'):
+                self.c.adjust_budget(config)
+            run.assert_called_once_with(plan)
+
+    def test_layerwise_report_binds_strategy_and_explicit_bands(self):
+        p = dict(self.p, RecallStrategy='layerwise', SinkTokens=0, RecentTokens=65)
+        tokens = token_settings('ninfer', p)
+        _, report = budget_evidence(tokens['effective'] | {'KvType': p['KvType']})
+        report.update(recall_strategy='layerwise', minimum_budget=128)
+        def validate(value):
+            return validate_budget_plan('KVMEM_BUDGET_PLAN ' + json.dumps(value), p, tokens)
+        self.assertEqual(validate(report)['minimum_budget'], 128)
+        for update in ({'recall_strategy': 'legacy'}, {'minimum_budget': 64}, {'minimum_budget': 192},
+                       {'minimum_budget': 129}, {'budget': 64}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                validate(report | update)
 
     def test_only_budget_changes_and_growth_is_allowed(self):
         before=self.c.status();original=copy.deepcopy(self.config)
@@ -121,27 +162,24 @@ class AutoBudget(unittest.TestCase):
             job.return_value.close.assert_called_once();process.wait.assert_called_once()
             self.assertIsNone(self.c.budget_job)
 
-    def test_explicit_reserve_and_prefill_are_not_silently_changed(self):
-        for key,value in (('Reserve',4096), ('Prefill',128)):
-            with self.subTest(parameter=key):
-                plan=copy.deepcopy(self.plan)
-                plan['token_settings']['effective'][key]=value
-                with patch.object(self.c,'inspect_model',return_value={'can_start':True}),patch.object(self.c,'plan',return_value=plan),patch.object(self.c,'_run_budget_plan') as run,self.assertRaisesRegex(ValueError,'Align reserve'):
-                    self.c.adjust_budget(self.config)
-                run.assert_not_called()
-
-    def test_prefill_over_effective_reserve_explains_both_values(self):
-        self.p.update(Prefill=4097, Reserve=4097)
-        self.plan['token_settings']['effective'].update(Prefill=4096, Reserve=4096)
-        with patch.object(self.c, 'inspect_model', return_value={'can_start': True}), \
-                patch.object(self.c, 'plan', return_value=self.plan), \
-                patch.object(self.c, '_run_budget_plan') as run:
-            with self.assertRaisesRegex(
-                ValueError, r'Prefill 不能超过 Gen Reserve.*Prefill \(4,097\) cannot exceed the effective Gen Reserve \(4,096\)'
-            ):
-                self.c.adjust_budget(self.config)
-        run.assert_not_called()
-        self.assertFalse(self.c.budget_busy)
+    def test_budget_quote_uses_normalized_explicit_reserve_and_prefill(self):
+        for prefill, effective_prefill in ((4095, 3968), (4352, 4096), (0, 1024)):
+            with self.subTest(prefill=prefill):
+                self.p.update(Prefill=prefill, Reserve=4097)
+                original = copy.deepcopy(self.config)
+                tokens = token_settings('ninfer', self.p)
+                _, report = budget_evidence(tokens['effective'] | {'KvType': self.p['KvType']})
+                plan = dict(self.plan, token_settings=tokens)
+                output = 'KVMEM_BUDGET_PLAN ' + json.dumps(report)
+                with patch.object(self.c, 'inspect_model', return_value={'can_start': True}), \
+                        patch.object(self.c, 'plan', return_value=plan), \
+                        patch.object(self.c, '_run_budget_plan', return_value=output) as run:
+                    result = self.c.adjust_budget(self.config)
+                run.assert_called_once_with(plan)
+                self.assertEqual((result['prefill'], result['reserve']), (effective_prefill, 4096))
+                self.assertEqual(result['changes'], {'Budget': 49152})
+                self.assertEqual(self.config, original)
+                self.assertFalse(self.c.budget_busy)
 
 
 if __name__=='__main__':unittest.main()

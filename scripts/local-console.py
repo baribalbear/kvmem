@@ -62,7 +62,7 @@ from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     without_secrets, normalize)
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
-from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8
+from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8, supports_vision_overlay
 
 
 def private_log(path, *, truncate=False):
@@ -261,9 +261,15 @@ class Controller:
         parameters = self.prefer_packaged_worker(parameters)
         worker = parameters.get('Worker') or self.worker_defaults()[backend]['path']
         value = self.worker_capabilities(worker, backend)
+        identity = dict(path=value['path'], executable_sha256=value['executable_sha256'])
+        if backend == 'ninfer':
+            identity['vision_overlay'] = supports_vision_overlay(value)
+            identity['host_embedding'] = value.get('host_embedding') is True
+        if 'explicit_thinking_switches' in value:
+            identity['explicit_thinking_switches'] = value['explicit_thinking_switches']
         return dict(schema_version=1, backend=backend, strategy=selected,
                     requested_worker=requested_worker,
-                    worker=dict(path=value['path'], executable_sha256=value['executable_sha256']),
+                    worker=identity,
                     profile=strategy_profile(value, selected))
 
     @staticmethod
@@ -296,7 +302,7 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'INFO '):
+            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
@@ -456,7 +462,8 @@ class Controller:
                     result.setdefault('environment',{})['STRATA_API_KEY']=api_key if reveal_secrets else '<redacted>'
                 else:
                     argv.extend(['--api-key', api_key if reveal_secrets else '<redacted>'])
-            result['warnings'] = self.redact(run.stdout[:start].strip())
+            warnings = (run.stdout[:start].strip(), result.get('warnings', ''))
+            result['warnings'] = self.redact('\n'.join(filter(None, warnings)))
             native_argv = result.get('native_argv', argv)
             result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'])
             require_launch_features(result['worker'], result.get('effective_parameters', params))
@@ -727,7 +734,7 @@ class Controller:
                 'limited': limited, 'limit_reasons': sorted(reasons), 'skipped': skipped,
                 'other_formats': {key[1:]: len(value) for key, value in other.items()}}
 
-    def status(self):
+    def status(self, *, probe_health=True):
         with self.lock:
             service = None
             service_error = None
@@ -787,19 +794,20 @@ class Controller:
             if running and self.active and (not service or service['worker_matches']):
                 port = self.active['parameters'].get('Port', 18200)
                 result['url'] = f'http://127.0.0.1:{port}'
-                try:
-                    target = result['url'] + '/health'
-                    api_key = self.active['parameters'].get('ApiKey')
-                    if api_key:
-                        target = urllib.request.Request(target, headers={'Authorization': 'Bearer ' + api_key})
-                    with urllib.request.urlopen(target, timeout=0.5) as response:
-                        if response.status == 200:
-                            result['state'] = 'ready'
-                            self.launch_was_ready = True
-                except urllib.error.HTTPError as error:
-                    error.close()
-                except (OSError, urllib.error.URLError):
-                    pass
+                if probe_health:
+                    try:
+                        target = result['url'] + '/health'
+                        api_key = self.active['parameters'].get('ApiKey')
+                        if api_key:
+                            target = urllib.request.Request(target, headers={'Authorization': 'Bearer ' + api_key})
+                        with urllib.request.urlopen(target, timeout=0.5) as response:
+                            if response.status == 200:
+                                result['state'] = 'ready'
+                                self.launch_was_ready = True
+                    except urllib.error.HTTPError as error:
+                        error.close()
+                    except (OSError, urllib.error.URLError):
+                        pass
             if self.memory_trial:
                 result['memory_trial'] = {**self.memory_trial, 'startup_verified': result['state'] == 'ready'}
             return result
@@ -928,15 +936,22 @@ class Controller:
             raise ValueError('自动调整暂支持 Windows 控制台 / Automatic budget adjustment currently requires Windows')
         clean = normalize(data, self.backends, path_root=self.backend_root)
         p = clean['parameters']
-        if p.get('RecallStrategy', 'legacy') == 'layerwise':
-            raise ValueError('分层召回尚无独立自动预算报告；请保留所选 KV 格式并手动设置预算 / Layerwise auto budget is not qualified; set its budget explicitly')
+        layerwise = p.get('RecallStrategy', 'legacy') == 'layerwise'
         if p['Backend'] != 'ninfer' or not p.get('Gpu') or ',' in p['Gpu'] or p.get('TensorParallel'):
             raise ValueError('自动调整暂支持 NInfer 单卡，请选择一张显卡 / Auto budget requires single-GPU NInfer')
         # Budget is the output of this operation, not an input constraint. Use a
         # legal seed so an oversized or zero current value cannot block planning.
-        p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
-                              + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
-                          max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
+        reserve = p.get('Reserve', DEFAULTS['Reserve']) // 64 * 64
+        if layerwise:
+            # The seed passes launch validation. Native keep bands set the lower bound,
+            # and the worker sizes any temporary graph probe from a fitting quote.
+            p['Budget'] = (p.get('Context', DEFAULTS['Context']) - reserve) // 64 * 64
+            if p['Budget'] < max(64, 256-reserve):
+                raise ValueError('Context 无法容纳 Gen 与最低 Budget / Context cannot fit Gen and minimum Budget')
+        else:
+            p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
+                                  + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
+                              max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
         with self.lock:
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')
@@ -951,20 +966,8 @@ class Controller:
             plan = self.plan(clean)
             if plan['worker'].get('budget_planning_version') != 1:
                 raise ValueError('后端尚不支持自动调整 budget，请更新后端 / Update worker to support automatic budget planning')
-            effective = plan['token_settings']['effective']
-            # Omitted fields use the launcher's defaults. Only explicit values
-            # must remain unchanged; report validation uses the effective plan.
-            if any(key in p and effective[key] != p[key] for key in ('Reserve', 'Prefill')):
-                prefill = p.get('Prefill')
-                reserve = effective['Reserve']
-                if prefill is not None and prefill > reserve:
-                    raise ValueError(
-                        f'Prefill 不能超过 Gen Reserve。当前 Prefill 为 {prefill:,}，生效的 Gen Reserve 为 {reserve:,}。'
-                        '请先修改其中一项，自动调整只修改 Budget。 / '
-                        f'Prefill ({prefill:,}) cannot exceed the effective Gen Reserve ({reserve:,}). '
-                        'Adjust either setting first. Auto adjustment changes Budget only.'
-                    )
-                raise ValueError('请先通过检查配置对齐 gen reserve 和 prefill；自动调整只修改 budget / Align reserve and prefill first; auto adjustment changes budget only')
+            if layerwise and (strategy_profile(plan['worker'], 'layerwise') or {}).get('budget_planning_version') != 1:
+                raise ValueError('请更新后端以支持分层召回自动预算 / Update worker to support layerwise automatic budget planning')
             result = validate_budget_plan(self._run_budget_plan(plan), p, plan['token_settings'])
             if self.budget_cancelled:
                 raise ValueError('Budget 测算已取消 / Budget planning cancelled')
@@ -1464,7 +1467,7 @@ class Handler(BaseHTTPRequestHandler):
                 revision = parse_qs(urlsplit(self.path).query).get('revision', [''])[0]
                 self.reply(200, self.control.log_snapshot(revision))
             elif path in ('/api/monitor/snapshot', '/props', '/slots', '/stats', '/server_info'):
-                state = self.control.status()
+                state = self.control.status(probe_health=False)
                 if not state['url']:
                     self.reply(503, {'error': 'No managed service is running'}); return
                 # Fixed read-only routes to the owned service, never an arbitrary URL.
@@ -1480,11 +1483,11 @@ class Handler(BaseHTTPRequestHandler):
                         if path=='/props' and state.get('active_config',{}).get('parameters',{}).get('Backend')=='radiance':
                             info=self.control.chat.get_json(state,'/server_info')
                             snapshot=self.control.chat.get_json(state,'/api/monitor/snapshot')
-                            if state.get('instance')!=self.control.status().get('instance'):
+                            if state.get('instance')!=self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body=enrich_props(json.loads(body),info,snapshot,state.get('radiance_template_effort'),state.get('monitor_devices'))
                         elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'radiance':
-                            if state.get('instance') != self.control.status().get('instance'):
+                            if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
                         self.reply(response.status, body)

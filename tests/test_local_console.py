@@ -223,12 +223,17 @@ class ConsoleTests(unittest.TestCase):
         worker = Path(self.tmp.name) / f'worker{EXE}'; worker.write_bytes(b'fixture')
         contract = dict(schema_version=1, backend='ninfer', query_scoring_revision=2,
                         independent_graph_lrfu=True, signed_lrfu_hits=True)
-        with patch.object(console.subprocess, 'run', return_value=SimpleNamespace(
-                returncode=0, stdout=json.dumps(contract))) as run:
+        with patch.object(console.subprocess, 'run', side_effect=[
+                SimpleNamespace(returncode=0, stdout=json.dumps(contract)),
+                SimpleNamespace(returncode=1, stderr='ninfer-serve: artifact path is required'),
+                SimpleNamespace(returncode=1, stderr='ninfer-serve: artifact path is required')]) as run:
             first = console.Controller.worker_capabilities(self.controller, worker, 'ninfer')
             second = console.Controller.worker_capabilities(self.controller, worker, 'ninfer')
-            self.assertEqual(first, second); self.assertEqual(run.call_count, 1)
+            self.assertEqual(first, second); self.assertEqual(run.call_count, 3)
+            self.assertTrue(first['explicit_thinking_switches'])
+            self.assertTrue(first['host_embedding'])
             self.assertEqual(len(first['executable_sha256']), 64)
+            self.assertEqual(run.call_args.args[0][1:], ['--embedding-residency', 'host'])
             self.assertEqual(run.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '-1')
         for value in ([], dict(contract, backend='llamacpp'), dict(contract, query_scoring_revision=1)):
             self.controller.worker_cache.clear()
@@ -323,6 +328,28 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(status['scoring_confirmed'])
         self.assertEqual(status['effective_scoring']['metadata_bytes'],1<<30)
         self.controller.active_plan['resolved_scoring']=dict(planned,metadata_bytes=256<<20)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
+    def test_layerwise_auto_staging_waits_for_resolved_marker(self):
+        planned=self.controller.scoring_from_argv(['worker','--kvmem-recall-strategy','layerwise'])
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 '
+            'requested_staging_bytes=0 (0=auto) requested_metadata_bytes=0 (0=auto) '
+            'activation_metadata_bytes=134217728\n'
+            'KVMEM_CHECKPOINT_RETENTION mode=auto target=10 estimated=10 metadata_bytes=1073741824 unit_bytes=1048576 state_bytes=524288\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertFalse(status['scoring_confirmed'])
+        self.assertNotIn('staging_bytes', status['effective_scoring'])
+        with self.controller.log_path.open('a',encoding='utf-8') as stream:
+            stream.write('KVMEM_LAYERWISE_STAGING mode=auto staging_bytes=39845888 query_chunk=512 projection_bytes=22028288 graph_bytes=136 transfer_min_bytes=16777216\n')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertEqual(status['effective_scoring']['staging_bytes'], 38 << 20)
+        self.controller.active_plan['resolved_scoring']=dict(planned,staging_bytes=16<<20)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
     def test_mixed_package_components_are_rejected(self):
@@ -491,7 +518,7 @@ class ConsoleTests(unittest.TestCase):
 
     def test_new_fields_validate_native_capabilities_and_single_key(self):
         for key, value in [('ApiKey', 'key,second'), ('ApiKey', 'key with space'), ('ApiKey', 'key\nheader'),
-                           ('LogLevel', 'verbose'), ('ThinkingMode', 'on'), ('Concurrency', 9),
+                           ('LogLevel', 'verbose'), ('ThinkingMode', 'invalid'), ('Concurrency', 9),
                            ('ChatTemplateFile', str(Path(self.tmp.name) / 'missing.jinja'))]:
             bad = json.loads(json.dumps(self.config)); bad['parameters'][key] = value
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
@@ -508,11 +535,12 @@ class ConsoleTests(unittest.TestCase):
         model = Path(self.tmp.name) / 'model with spaces.ninfer'; model.touch()
         self.config['parameters'].update(Model=str(model), Worker=str(worker),
             Gpu='GPU-00000000-0000-0000-0000-000000000001', ThinkingBudget=256,
-            ReasoningEffort='medium', PreserveThinking=True, WorkerArgs=['--threads', '2'])
+            ReasoningEffort='medium', ThinkingMode='on', PreserveThinking=True, WorkerArgs=['--threads', '2'])
         argv = self.controller.plan(self.config)['argv']
         self.assertEqual(argv[-2:], ['--threads', '2'])
         self.assertEqual(argv[argv.index('--default-reasoning-effort') + 1], 'medium')
         self.assertEqual(argv[argv.index('--default-thinking-budget') + 1], '256')
+        self.assertIn('--thinking', argv)
         self.assertIn('--preserve-thinking', argv)
         self.assertEqual(list(Path(self.tmp.name).glob('*.json')), [])
         for overrides in ({'ReasoningEffort': 'bad'}, {'ThinkingMode': 'off'},
@@ -977,10 +1005,32 @@ class ConsoleTests(unittest.TestCase):
         response.__enter__.return_value.status = 200
         try:
             with patch.object(console.urllib.request, 'urlopen', return_value=response) as request:
+                route = self.controller.status(probe_health=False)
+                self.assertEqual(route['url'], 'http://127.0.0.1:18200')
+                request.assert_not_called()
                 result = self.controller.status()
             self.assertEqual(result['state'], 'ready')
             self.assertEqual(result['url'], 'http://127.0.0.1:18200')
             request.assert_called_once_with('http://127.0.0.1:18200/health', timeout=0.5)
+        finally:
+            self.controller.process = None
+
+    def test_monitor_routes_forward_without_rechecking_health(self):
+        self.controller.active = self.config
+        self.controller.process = SimpleNamespace(poll=lambda: None, pid=123)
+        paths = ('/api/monitor/snapshot', '/props', '/slots')
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        response.__enter__.return_value.read.return_value = b'{}'
+        try:
+            with patch.object(console.urllib.request, 'urlopen', return_value=response) as send:
+                for path in paths:
+                    handler = MagicMock(path=path, control=self.controller, headers={})
+                    handler.trusted.return_value = True
+                    console.Handler.do_GET(handler)
+                    handler.reply.assert_called_once_with(200, b'{}')
+            self.assertEqual([args[0].full_url for args, _ in send.call_args_list],
+                             ['http://127.0.0.1:18200' + path for path in paths])
         finally:
             self.controller.process = None
 

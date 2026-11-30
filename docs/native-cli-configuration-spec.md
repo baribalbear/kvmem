@@ -182,7 +182,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | 频率惩罚 | -2–2 | `--frequency-penalty` | 同名 | 直接沿用 |
 | 重复惩罚 | 正数 | `--repeat-penalty` / `--repetition-penalty` | 无对应项 | 保留 llama 原名；不映射到存在/频率惩罚 |
 | 随机种子 | 无符号整数或继承 | `--seed` / `-s`，uint32 | `--seed`，uint64 | 名称沿用，范围按后端；相同 seed 不承诺跨后端相同输出 |
-| 默认思考 | 继承/开/关 | `--enable-thinking` / `--no-think` | `--no-thinking`；普通聊天默认思考 | 公共 UI 正向显示；生成原生开关；不把所有模型默认推断为同一值 |
+| 思考 | 开启／关闭 | `--enable-thinking` / `--no-think` | `--thinking` / `--no-thinking` | 启动配置发出所选的原生开关 |
 | 思考预算 | 继承或 tokens | `--reasoning-budget`：-1 不限、0 立即结束、正整数 | `--default-thinking-budget`：仅正整数，省略未设置 | 公共 UI 的可移植输入为继承/正整数；llama 0 独立保留，不转换成 NInfer 关闭思考 |
 | 思考预算提示 | 文本 | `--reasoning-budget-message` | `--thinking-budget-message` | 公共 UI；保留原生名及结束控制语义 |
 | 思考强度 | 模型相关枚举 | `--reasoning-effort` | `--default-reasoning-effort` | 公共 UI；按模型和后端校验，不仅按名称翻译 |
@@ -202,7 +202,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | Ngram 草稿 | 无对应项 | `--ngram-draft-tokens`、`--ngram-min-match` | NInfer 可选；开启 spec 后省略宽度会默认 15，明确关闭须传 0 |
 | MTP KV 格式 | `--spec-kv-dtype` | 跟随主 KV 格式 | llama 可单独配置，NInfer 显示跟随主 KV |
 | 视觉启用 | 提供 `--mmproj` | `--vision` | 公共 UI；llama 需要独立 projector，NInfer 需要模型包含视觉资源 |
-| 视觉位置 | `--mmproj-offload` / `--no-mmproj-offload`，可选 `--mmproj-device` | `--vision-residency resident\|overlay\|cpu` | 公共 CPU/GPU 选择按后端映射，overlay 不是普通 GPU 开关，KVMem 下不可用 |
+| 视觉位置 | `--mmproj-offload` / `--no-mmproj-offload`，可选 `--mmproj-device` | `--vision-residency resident\|overlay\|cpu` | NInfer 支持 GPU 常驻、单卡 GPU Overlay 和 CPU；Overlay 需 worker 声明支持 |
 | 图像 token 控制 | `--image-min-tokens`、`--image-max-tokens` | `--vision-max-merged` | 同组展示，保留原生命名和计量含义，不承诺相同数值得到相同图像质量/大小 |
 | 视频采样 | `--video-fps` | 无对应启动项；当前 KVMem 不开放视频 | llama 高级项并按组合校验 |
 
@@ -239,7 +239,7 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | `--api-key` | 一个或逗号分隔多个 key；可累计 |
 | `--api-key-file` | 每行一个 key；忽略空行和 # 注释行 |
 | `--timeout` / `-to` | 非负整数秒；默认 1800；HTTP 读写超时 |
-| `--threads-http` | 固定 HTTP 工作线程数；省略或非正数自动使用 `2 × --parallel`，不随宿主 CPU 核数或请求队列扩容 |
+| `--threads-http` | 固定 HTTP 工作线程数。省略或非正数时，单路使用 4 个，多路使用 `2 × --parallel`，不随宿主 CPU 核数或请求队列扩容 |
 | `--ui-dir` / `--path` | 静态页面目录，启用页面时需有可读 index.html |
 | `--no-ui` / `--no-webui` | 禁用内置页面 |
 | `--ui` / `--webui` | 启用内置页面；默认启用；可覆盖环境变量关闭 |
@@ -491,10 +491,10 @@ KVMem 新公共配置的默认策略由一份版本化定义提供，模板可�
 | 原生参数 | 输入和原生行为 |
 |---|---|
 | `--vision` | 启用模型的视觉资源，默认关；原生视频能力不代表 KVMem 视频可用 |
-| `--vision-residency` | resident/overlay/cpu，默认 resident；KVMem 仅 resident/cpu |
+| `--vision-residency` | resident/overlay/cpu，默认 resident；KVMem 的 overlay 需要单张 GPU 和配套 worker |
 | `--vision-cpu` | 同时启用 vision 并选择 CPU |
 | `--cpu-vision-idle-seconds` | Qwen CPU视觉权重按需加载；最后一个编码器释放后空闲超时卸载，默认300秒，0禁用自动卸载 |
-| `--vision-offload` | 必须带 on/off；on 选择 overlay，off 选择 resident，本身不启用 vision；KVMem 下不允许 on |
+| `--vision-offload` | 必须带 on/off；on 选择 overlay，off 选择 resident，本身不启用 vision；统一启动器使用 vision-residency |
 | `--vision-max-merged` | 每媒体项 merged tokens，64–16384；默认 16384，CPU 且未显式指定时为 256 |
 | `--media-cache-mib` | 保留的预处理媒体，默认 1024 MiB；0 关闭 |
 | `--media-live-mib` | 正整数 MiB；活跃预处理媒体总预算，默认 2048 |
@@ -600,7 +600,7 @@ Windows 启动器先按原生参数顺序解析 `WorkerArgs` 中的 Context、Pr
 | NInfer 快速预填充 | 当前 KVMem 仅允许 int8/rk8v4/rk4v4/rk4v4-e8/rk2v4-e8；具体有效 chunk 可能被调整 | 格式切换时重新校验，展示调整结果 |
 | llama 多卡 | 显式选择至少两张同一 CUDA 后端的设备；不允许重复设备；需要 gpu-layers=all 和 layer/tensor；比例列表逐卡对应；row 被服务拒绝 | 切分方式、GPU 层数和设备列表一起校验；不因解析器识别 row 就展示为可用 |
 | GPU 顺序 | NInfer devices 与 device 互斥；stage-layers 依赖多卡；设备要求匹配 compute capability | UUID 持久保存，启动时解析可见索引；不假定索引长期稳定 |
-| NInfer KVMem 模式 | 不支持模型路由、休眠、graft、Flash Next 家族、overlay 视觉、并行 prefill、非 default CUDA memory policy | 参数仍保留在原生清单；当前配置禁用并说明原因 |
+| NInfer KVMem 模式 | 不支持模型路由、休眠、graft、Flash Next 家族、并行 prefill、非 default CUDA memory policy | 参数仍保留在原生清单；当前配置禁用并说明原因 |
 | NInfer 原生缓存 | catalog/hybrid 与 KVMem 历史管理不是同一套；KVMem 明确拒绝多项模式和专属参数，部分其他缓存字段被解析后原生缓存路径关闭 | UI 禁用不适用的原生缓存配置；不要把“参数被接受”标为“对 KVMem 生效”；no-prefix-reuse、derive-session-keys 单独保留 |
 | NInfer no-prefix-reuse | 与 derive-session-keys 和相应原生缓存容量/目录设置冲突 | 关闭复用时检查依赖项，不悄悄保留矛盾设置 |
 | NInfer hybrid | 与 catalog 专属参数、显式 original 模式和多卡 pipeline 互斥；prefix-cache-file 需要 Host 层 | 作为原生模式独立配置，不混入 KVMem SSD |
@@ -681,17 +681,16 @@ UI 只提供常用设置，不复制完整原生命令行。以下名称属于 U
 | `ModelAlias` | 服务与并发 → 高级 | `--alias NAME` | `--model-id NAME` |
 | `LogLevel` | 服务与并发 → 高级 | `--verbosity`：off=0、error=1、warning=2、info=3、trace=4、debug=5 | `--log-level` 对应文字值 |
 | `ChatTemplateFile` | 模板与图像 → 高级 | `--chat-template-file PATH` | `--chat-template PATH`（此处原生含义就是文件） |
-| `ThinkingMode` | 生成与思考 | default 不传覆盖，on=`--enable-thinking`，off=`--no-think` | default 不传覆盖，off=`--no-thinking`；缺少原生启动 on 选项，UI 禁用 on，不模拟成其他参数 |
+| `ThinkingMode` | 生成与思考 | on=`--enable-thinking`，off=`--no-think` | on=`--thinking`，off=`--no-thinking` |
 | `Concurrency` | 服务与并发 | `--parallel N`，1–8；当前控制台单卡，允许公共 SSD，H 需容纳所有并发工作集 | `--max-concurrency N`，1–8 |
 
-模型名、日志和模板文件留空时不产生覆盖参数；思考模式继承各自原生默认，不能把 llama 的默认关闭和 NInfer 的模型默认描述为相同的运行状态。思考预算仍仅对 NInfer 开放，UI 关闭思考时不发送预算。温度、top-p 等继续交给聊天请求。
+模型名、日志和模板文件留空时省略对应的覆盖参数。启动配置提供开启和关闭两种思考选项。旧版配置中的 `default` 仍可由脚本与 API 读取。需要选择的旧草稿会在启动前提示用户。关闭思考时，界面省略思考预算与强度。温度、top-p 等在聊天请求中设置。
 
 密钥支持随机生成与显示/隐藏，只在页面内存和正在运行的控制器/worker 中保留。浏览器草稿、个人模板和控制器保存的草稿都排除密钥；刷新后重启服务需要重新输入。预览/复制命令使用 `<redacted>`，手动执行前要替换占位符。控制器不把密钥写入启动计划临时 JSON；状态只报告是否配置，日志接口屏蔽已用密钥。当前控制器对自己管理的服务自动携带密钥读取健康状态和固定监控路由；外部聊天客户端仍须提供密钥。
 
 启动器的同一设置不能同时从命名字段和 `WorkerArgs` 覆盖。未使用相应命名字段时，直接脚本仍可保留原有原生高级参数；UI 的原生参数数组继续使用小范围白名单，不开放任意参数传递。
 
-NInfer 启动器和 UI 另提供 `ReasoningEffort` 与 `PreserveThinking`，分别映射到
-`--default-reasoning-effort` 与 `--preserve-thinking`；当前两个控件只对 NInfer 开放。
+NInfer 的 `ReasoningEffort` 映射到 `--default-reasoning-effort`，`PreserveThinking` 映射到 `--preserve-thinking` 或 `--no-preserve-thinking`。旧版 NInfer 支持的开关以启动预检为准。
 思考模式为 off 时不得设置思考强度；保留历史思考独立控制。`ThinkingBudget` 保持原有映射。
 UI 继续通过 JSON 参数数组调用内部脚本。直接脚本增加 `WorkerArgsFile`，读取 UTF-8 JSON
 字符串数组，和 `WorkerArgs` 互斥，读取后走同一套冲突校验及原生参数编码。

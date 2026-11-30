@@ -6,7 +6,7 @@
     "base_commit": "a946eb541a6d3051496bdcc451a0fa85772b8dfd",
     "license_file": "backends/llamacpp/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
+    "patched_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
     "patches": [
       {
         "id": "kvmem",
@@ -82,6 +82,16 @@
         ],
         "after_tree": "91052c898e8bdcc9ced956ebbe63b6ce4d442a7f",
         "source": "Preserve KVMem logical rows for multimodal MTP with device-backed hidden states."
+      },
+      {
+        "id": "nariq-mtp-shared-output",
+        "path": "backends/patches/llamacpp-nariq-mtp-shared-output.patch",
+        "sha256": "5e71e37b918d90777d8fa97e314a58662b79f2e63c4f9d3c5ffa4ad3e96d6f95",
+        "requires": [
+          "mtp-logical-position"
+        ],
+        "after_tree": "d477a938ad104241d24f1fc4571a62224f2728dc",
+        "source": "Allow Qwen3.5/3.8 NariQ MTP blocks to share the banded trellis LM head and keep draft embeddings on the host input buffer path."
       }
     ]
   },
@@ -91,7 +101,7 @@
     "base_commit": "5fe3107796c050d5ab6e7c0e23f0a921958914e3",
     "license_file": "backends/ninfer/LICENSE",
     "local_changes": "Ordered local patches over the pinned upstream; verify every patch and the complete prepared tree.",
-    "patched_tree": "68059da9e4745922a2d021e780ae04fd2db8ffee",
+    "patched_tree": "47b5f46134b4c523bfebcc15aab1cab9f73fe2a0",
     "patches": [
       {
         "id": "kvmem-2026-11-25",
@@ -138,13 +148,76 @@
         "after_tree": "72b409bdda5a39466c5f519f7b994d5a8fc45432"
       },
       {
+        "id": "ninfer-kvmem-vision-overlay",
+        "path": "backends/patches/ninfer-kvmem-vision-overlay.patch",
+        "sha256": "20d1ceb7956590bc5ed0bb31e9e64414ea3bf52bd5dc1392b51e15f74685decc",
+        "requires": [
+          "generated-history"
+        ],
+        "after_tree": "b8fd493715e22be66b3f2072b05c3a6e3f39a73e"
+      },
+      {
+        "id": "ninfer-layerwise-output-budget",
+        "path": "backends/patches/ninfer-layerwise-output-budget.patch",
+        "sha256": "36652038d009321108e02a66c6e103f78b027a21e1da3e0c5174d54750895497",
+        "requires": [
+          "ninfer-kvmem-vision-overlay"
+        ],
+        "after_tree": "c56b0a27087e32ab26215110bd2732f95eb1f251"
+      },
+      {
+        "id": "ninfer-layerwise-rolling-gen",
+        "path": "backends/patches/ninfer-layerwise-rolling-gen.patch",
+        "sha256": "4497a572468ba29387c0bc13eb008cef74ab6ef9c95a1a557584edd90f9a1140",
+        "requires": [
+          "ninfer-layerwise-output-budget"
+        ],
+        "after_tree": "64d954cc8c7376be64a8ef7153a946c78c3e9994"
+      },
+      {
+        "id": "ninfer-workbuddy-agent-adapter",
+        "path": "backends/patches/ninfer-workbuddy-agent-adapter.patch",
+        "sha256": "93ed1a0a744df5e7b5c7d9a76ccf1f1ab616c8e66a2510d8d34a9bd2912206d4",
+        "requires": [
+          "ninfer-layerwise-rolling-gen"
+        ],
+        "after_tree": "5f6560ff0629cd92ee9da9997b03a08d820248a7"
+      },
+      {
+        "id": "ninfer-layerwise-auto-budget",
+        "path": "backends/patches/ninfer-layerwise-auto-budget.patch",
+        "sha256": "373bda718a604dcc6ac2ea306efdac5cab0f0595ce2d59091edea91406f72651",
+        "requires": [
+          "ninfer-workbuddy-agent-adapter"
+        ],
+        "after_tree": "82ecebce3685c3556c6f26417548c5818a73b1f8"
+      },
+      {
+        "id": "ninfer-layerwise-budget-graph",
+        "path": "backends/patches/ninfer-layerwise-budget-graph.patch",
+        "sha256": "806c46756226c8bc1c60e8f3d301b2b15260595d6fac062dfa43e6e09d081df0",
+        "requires": [
+          "ninfer-layerwise-auto-budget"
+        ],
+        "after_tree": "c00e51ea0c54f2e8fcaf8dd21cf828edd134910a"
+      },
+      {
+        "id": "ninfer-layerwise-auto-staging",
+        "path": "backends/patches/ninfer-layerwise-auto-staging.patch",
+        "sha256": "9d92a104f3d6649bb2d7facc72090019327bc48c6c3577863d57efc8c94fbada",
+        "requires": [
+          "ninfer-layerwise-budget-graph"
+        ],
+        "after_tree": "7a63c2fe8042b3003b714c271e253f31e169be62"
+      },
+      {
         "id": "exl3",
         "path": "backends/patches/ninfer-exl3.patch",
         "sha256": "579809f724e492220f4959d6314d0eb913e321bfcae944726aeb32ca25cfe588",
         "requires": [
-          "generated-history"
+          "ninfer-layerwise-auto-staging"
         ],
-        "after_tree": "34838ca8b4afe6d63a2f2f943c0a16f64a6c3c25",
+        "after_tree": "e7913877cb91d8b57027589f88ee5d6889f422e4",
         "source": "giveen/ninfer-ext@b6886f67: EXL3 mul1 / trellis_t16_v1 dense runtime (format, geometry, A16 kernels, linear and fused input-projection, SwiGLU and residual consumers), artifact reader and tests; quantizer and Flash-Next expert offload not ported"
       },
       {
@@ -154,17 +227,17 @@
         "requires": [
           "exl3"
         ],
-        "after_tree": "98d8dc5bd34950ed48b36f94db94af74f2554c7b",
+        "after_tree": "ad16899a017f28199cd12be0628f2c6b48fad45d",
         "source": "This fork: GGUF matrices whose row count is no multiple of the matrix kernel's 128-row tiles (vocabulary-pruned output heads) take the vector and dequantized routes instead of failing with unsupported geometry; regression test in tests/ops/linear/test_gguf.cpp"
       },
       {
         "id": "qwen-vision-cpu-isa",
         "path": "backends/patches/ninfer-qwen-vision-cpu-isa.patch",
-        "sha256": "5cdee67fdacdb5ad50ed28ab8ccc89071bf30754b6291c1d6429860cb6f0f592",
+        "sha256": "483b1fe77a71ce4222da3615c7305454eb9e13051d0385497e2751c55d410aa6",
         "requires": [
           "gguf-ragged-rows"
         ],
-        "after_tree": "68059da9e4745922a2d021e780ae04fd2db8ffee",
+        "after_tree": "47b5f46134b4c523bfebcc15aab1cab9f73fe2a0",
         "source": "This fork: the NINFER_QWEN_VISION_CPU_ISA CMake option (empty, AVX2 or AVX512) compiles the Qwen3.5-family CPU Vision encoder, src/models/qwen3_5/execution/vision_cpu.cpp, for that instruction set with fused multiply-add allowed (/fp:contract on MSVC). With AVX512 the encoder's 4x16 projection tile uses AVX-512 FMA intrinsics, rather than relying on the compiler to vectorize the portable loop. At startup the engine logs the encoder's ISA (CPU Vision encoder isa=...). Empty keeps upstream's baseline build"
       }
     ]

@@ -98,15 +98,24 @@
     SinkTokens:12288,RecentTokens:1024,Concurrency:1,RetainedSessions:1,ThinkingBudget:16384,
     ReasoningEffort:'xhigh',PreserveThinking:true,SpeculativeMode:'mtp',VisionResidency:'cpu',VisionTokens:1024,
     QueryScorer:'page-softmax',GraphAlpha:0.2,Lrfu:false,ScoreAggregation:'mean',QueryMaxTokens:512,QueryReplayMaxTokens:2048};
-  const ninferDefaultPreset={...commonPreset,Backend:'ninfer',QueryMaxTokens:0,QueryReplayMaxTokens:0,ThinkingMode:'default',ThinkingBudget:0,KvType:'int8',Prefill:256,DraftTokens:4,DraftPolicy:'adaptive',NgramDrafts:31,NgramMinMatch:12,FastPrefill:true,DeviceProfile:'auto',Vision:true};
+  const ninferDefaultPreset={...commonPreset,Backend:'ninfer',QueryMaxTokens:0,QueryReplayMaxTokens:0,ThinkingMode:'on',ThinkingBudget:0,KvType:'int8',Prefill:256,DraftTokens:4,DraftPolicy:'adaptive',NgramDrafts:31,NgramMinMatch:12,FastPrefill:true,DeviceProfile:'auto',Vision:true};
   const presets = [
-    {id:'radiance',title:['RX 9000 系列 16GB · 极速档','RX 9000 Series 16GB · Speed'],note:['256K 上下文 · 36K KV · CPU 视觉','256K context · 36K KV · CPU vision'],parameters:{...commonPreset,"Backend":"radiance","Budget":36864,"Reserve":4096,"KvType":"fp8","StateCacheType":"f32","Prefill":256,"SpeculativeMode":"dflash2","DraftTokens":7,"DraftPolicy":"fixed","Vision":true,"ThinkingMode":"default","ThinkingBudget":0,"VramReserveMiB":256,"EmbeddingPlacement":"ram","CpuThreads":8,"VisionCacheMiB":64,"VisionTokens":256,"NgramDrafts":0,"NgramMinMatch":12}},
+    {id:'radiance',title:['RX 9000 系列 16GB · 极速档','RX 9000 Series 16GB · Speed'],note:['256K 上下文 · 36K KV · CPU 视觉','256K context · 36K KV · CPU vision'],parameters:{...commonPreset,"Backend":"radiance","Budget":36864,"Reserve":4096,"KvType":"fp8","StateCacheType":"f32","Prefill":256,"SpeculativeMode":"dflash2","DraftTokens":7,"DraftPolicy":"fixed","Vision":true,"ThinkingMode":"on","ThinkingBudget":0,"VramReserveMiB":256,"EmbeddingPlacement":"ram","CpuThreads":8,"VisionCacheMiB":64,"VisionTokens":256,"NgramDrafts":0,"NgramMinMatch":12}},
     {id:'ninfer-speed',title:['NInfer · 极速档','NInfer · Speed'],
       parameters:{...ninferDefaultPreset,SpeculativeMode:'dflash2',DraftTokens:5,DraftPolicy:'fixed',Budget:36*1024,Reserve:4*1024,NgramDrafts:0},
       note:['启用 DFlash2，历史 KV 预算较少，侧重响应速度。','Uses DFlash2 with a smaller history KV budget, prioritizing response speed.']},
     {id:'ninfer-quality',title:['NInfer · 质量档','NInfer · Quality'],
       parameters:{...ninferDefaultPreset,SpeculativeMode:'mtp',DraftTokens:3,Budget:48*1024,Reserve:4*1024,NgramDrafts:0},
       note:['启用 MTP，历史 KV 预算较大，侧重保留更多历史信息。','Uses MTP with a larger history KV budget, retaining more historical context.']},
+    {id:'ninfer-bonsai-8gb',title:['Bonsai 2.5 27B · 8 GB 单卡','Bonsai 2.5 27B · 8 GB single GPU'],
+      parameters:{Backend:'ninfer',RecallStrategy:'layerwise',Context:262144,Budget:26944,Reserve:4096,
+        Prefill:256,MaxTokens:0,HostMiB:8192,SinkTokens:'',RecentTokens:'',KvType:'rk4v4',
+        Concurrency:1,RetainedSessions:2,SpeculativeMode:'mtp',DraftTokens:3,DraftPolicy:'adaptive',
+        NgramDrafts:0,FastPrefill:false,DeviceProfile:'off',ThinkingMode:'off',PreserveThinking:false,
+        Vision:true,VisionResidency:'overlay',VisionTokens:1024,
+        EmbeddingPlacement:'ram',WorkerArgs:['--cuda-graph-allowance-mib','16']},
+      note:['适用于 Bonsai 2.5 27B T5 Vision，256K 上下文、RK4V4、Host 嵌入和 Overlay 视觉。',
+        'For Bonsai 2.5 27B T5 Vision with 256K context, RK4V4, host embeddings and overlay vision.']},
     {id:'llamacpp-default',title:['llama.cpp · 默认模板','llama.cpp · Default template'],parameters:{...commonPreset,Backend:'llamacpp',ThinkingMode:'on',KvTypeK:'q8_0',KvTypeV:'q8_0',Prefill:256,DraftTokens:3,DraftPolicy:'fixed',Vision:true}},
     {id:'polystrata-default',title:['PolyStrata · 默认模板','PolyStrata · Default template'],parameters:{...commonPreset,Backend:'polystrata',Budget:36*1024,Reserve:4*1024,ThinkingBudget:0,ThinkingMode:'on',KvType:'q8_0',Prefill:512,DraftTokens:2,DraftPolicy:'adaptive',Vision:false,RetainedSessions:2,VramReserveMiB:256,WorkerArgs:['--elastic-experts-headroom','--elastic-headroom-mib','128','--elastic-physical-reserve-mib','512']},
       note:['256K 上下文 · 36K 驻留 · 4K 生成预留 · 思考不限额','256K context · 36K resident · 4K reserve · no fixed thinking cap']},
@@ -122,7 +131,7 @@
       note:['文本、无草稿起点；仍需当前 worker 确认该组合。','Text without drafts; the selected worker must qualify this combination.'],
       parameters:{Backend:backend,RecallStrategy:'layerwise',Context:262144,Budget:32768,Reserve:1024,HostMiB:16384,
         Prefill:backend==='polystrata'?512:256,MaxTokens:1024,Concurrency:1,RetainedSessions:1,
-        SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,ThinkingMode:'default',
+        SpeculativeMode:'none',DraftTokens:0,DraftPolicy:'fixed',Vision:false,ThinkingMode:backend==='llamacpp'?'off':'on',
         SinkTokens:'',RecentTokens:'',KvType:backend==='llamacpp'?'q8_0':backend==='polystrata'?'f16':'bf16',
         ...(backend==='llamacpp'?{KvTypeK:'q8_0',KvTypeV:'q8_0'}:{}),...(explicitLayerwiseRecipeResources[backend]||{})}
     })),
@@ -201,7 +210,9 @@
         if(input.value===input.dataset.workerDefault)input.value='';
         delete input.dataset.workerDefault;delete input.dataset.defaultWorker;delete input.dataset.uiOnly;
       }
-      input.placeholder=tr('使用后端默认值','Use backend default');
+      const autoDefault=(name==='LayerwiseMetadataMiB'&&profile?.checkpoint_retention?.metadata_default==='auto')||
+        (name==='LayerwiseStagingMiB'&&profile?.staging_default==='auto');
+      input.placeholder=autoDefault?tr('自动','Auto'):tr('未报告','Not reported');
       if(input.value===''&&Object.hasOwn(values,name)){
         input.value=String(values[name]);input.dataset.workerDefault=input.value;input.dataset.defaultWorker=key;input.dataset.uiOnly='true';
       }else if(input.dataset.workerDefault!==undefined&&input.value===input.dataset.workerDefault&&Object.hasOwn(values,name)){
@@ -394,6 +405,7 @@
     const parameters={};
     root.querySelectorAll('[data-param]').forEach(el=>{
       if((el.disabled&&el.dataset.keepDraft!=='true')||el.dataset.secret==='true')return;
+      if(el.dataset.param==='CudaGraphAllowanceMiB')return;
       if(el.dataset.param==='LayerwiseCheckpointTarget'&&el.value==='')return;
       if(Object.hasOwn(layerwiseResources,el.dataset.param)&&(el.value===''||!resourceOverride(el)))return;
       const value=el.dataset.booleanSelect==='true'?el.value==='true':el.type==='checkbox'?(el.dataset.inverted==='true'?!el.checked:el.checked):el.multiple?Array.from(el.selectedOptions).map(x=>x.value).join(','):(el.type==='number'||el.dataset.valueType==='number')&&el.value!==''?Number(el.value):el.value;
@@ -424,11 +436,29 @@
     draftStatus();
   }
   function scheduleSave(){if(configurationLocked())return;dirty=true;saveError=false;draftStatus();clearTimeout(saveTimer);saveTimer=setTimeout(saveEditing,400);}
+  function migrateLegacyEmbedding(parameters,args=parameters.WorkerArgs){
+    if(parameters.Backend!=='ninfer'||!Array.isArray(args))return parameters;
+    const flag='--embedding-residency',index=args.indexOf(flag);
+    if(index<0||index!==args.lastIndexOf(flag))return parameters;
+    const value=args[index+1];
+    if(value!=='host'&&value!=='device')return parameters;
+    const placement=value==='host'?'ram':'vram';
+    if(parameters.EmbeddingPlacement&&parameters.EmbeddingPlacement!==placement)return parameters;
+    return {...parameters,EmbeddingPlacement:placement,WorkerArgs:[...args.slice(0,index),...args.slice(index+2)]};
+  }
   function restoreDraft(draft){
     draft=preferBundledWorker(draft);
     if(configurationLocked()){render(runningParameters||pendingParameters||draft.parameters);return;}
-    render(draft.parameters);
-    if(draft.raw){const weights=root.querySelector('[data-param=TensorSplit]');if(weights&&typeof draft.raw.TensorSplit==='string'){weights.value=draft.raw.TensorSplit;weights.dispatchEvent(new Event('input'));}const layers=root.querySelector('[data-param=StageLayers]');if(layers&&typeof draft.raw.StageLayers==='string'){layers.value=draft.raw.StageLayers;layers.dispatchEvent(new Event('input'));}const native=root.querySelector('[data-native]');if(native&&typeof draft.raw.WorkerArgs==='string'){native.value=draft.raw.WorkerArgs;native.dispatchEvent(new Event('input'));}}
+    let parameters=draft.parameters;
+    let nativeArgs=draft.raw?.WorkerArgs;
+    if(typeof nativeArgs==='string'){
+      try{
+        parameters=migrateLegacyEmbedding(parameters,JSON.parse(nativeArgs));
+        if(parameters!==draft.parameters)nativeArgs=JSON.stringify(parameters.WorkerArgs);
+      }catch{}
+    }
+    render(parameters);
+    if(draft.raw){const weights=root.querySelector('[data-param=TensorSplit]');if(weights&&typeof draft.raw.TensorSplit==='string'){weights.value=draft.raw.TensorSplit;weights.dispatchEvent(new Event('input'));}const layers=root.querySelector('[data-param=StageLayers]');if(layers&&typeof draft.raw.StageLayers==='string'){layers.value=draft.raw.StageLayers;layers.dispatchEvent(new Event('input'));}const native=root.querySelector('[data-native]');if(native&&typeof nativeArgs==='string'){native.value=nativeArgs;native.dispatchEvent(new Event('input'));}}
     draftStatus();
   }
   function markResourceEdit(event){if(Object.hasOwn(layerwiseResources,event.target.dataset.param)){delete event.target.dataset.workerDefault;delete event.target.dataset.defaultWorker;delete event.target.dataset.uiOnly;}}
@@ -492,6 +522,7 @@
   }
   function launchData(){
     const data=collect(),p=data.parameters;
+    if(!['on','off'].includes(p.ThinkingMode))throw Error(tr('请为思考选择开启或关闭。','Choose On or Off for Thinking.'));
     if(p.RecallStrategy==='layerwise'&&info.recall_strategy_version!==1)throw Error(tr('请更新完整控制台以使用分层召回。','Update the complete console to use layerwise recall.'));
     if(info.query_scoring_version!==2)throw Error(tr('启动配置已更新，请完整更新并重启控制台，再刷新页面。','Launch settings changed. Update and restart the complete console, then refresh.'));
     if(p.Backend==='llamacpp'&&info.kv_cache_version!==1)throw Error(tr('K/V 独立格式设置已更新，请先关闭原启动窗口并重新启动控制台，然后刷新页面。','Independent K/V settings have been updated. Close the original startup window, restart the console, then refresh this page.'));
@@ -532,7 +563,7 @@
         row(tr('实际 KV 块大小','Effective KV block size'),`${plan.block_tokens} tokens`,p.Backend==='polystrata'?'BlockTokens':null);
         for(const [key,label] of Object.entries(labels)){const before=plan.requested[key],after=plan.effective[key];row(label,`${before===after?after:`${before} → ${after}`} tokens`+(before===after?'':tr(' · 已自动调整',' · Adjusted automatically')),key);}
       }
-      row(tr('对外模型名','Served model name'),result.effective_settings?.model_alias||p.ModelAlias||tr('沿用模型名称','Use model name'),'ModelAlias');
+      row(tr('对外模型名','Served model name'),result.effective_settings?.model_alias||p.ModelAlias||tr('未设置别名','No alias configured'),'ModelAlias');
       row(tr('API 访问密钥','API access key'),p.ApiKey?tr('已设置 · 预览隐藏密钥','Configured · Hidden in preview'):tr('未设置','Not configured'),'ApiKey');
       const reserveAt=result.argv.indexOf(p.Backend==='polystrata'?'--reserve':'--kvmem-gen-reserve'),outputAt=result.argv.indexOf(p.Backend==='polystrata'?'--max-tokens':p.Backend==='ninfer'?'--default-max-tokens':'-n');
       if(reserveAt>=0&&outputAt>=0){const reserve=Number(result.argv[reserveAt+1]),requested=Number(result.argv[outputAt+1]);row(tr('默认输出预算 / 追加空间','Default output budget / append workspace'),`${requested} / ${reserve} tokens · `+tr('追加空间可循环复用，输出预算可超过 R','Append workspace is reusable; output budget may exceed R'),'Reserve');}
@@ -551,6 +582,51 @@
   function message(text,error=false){const el=root.querySelector('[data-launch-message]');if(el){el.textContent=text;el.classList.toggle('l-error',error);el.setAttribute('role',error?'alert':'status');}}
   async function api(path,data,timeout=60000){const response=await fetch('/api/launcher/'+path,{method:data===undefined?'GET':'POST',headers:data===undefined?{}:{'Content-Type':'application/json','X-KVMem-Token':info.token},body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(timeout)});const value=await response.json();if(!response.ok)throw Error(value.error||'HTTP '+response.status);return value;}
   function collect(){const params={};root.querySelectorAll('[data-param]').forEach(el=>{if(el.disabled||el.dataset.uiOnly==='true')return;const k=el.dataset.param;if(el.type==='checkbox'){const checked=el.dataset.inverted==='true'?!el.checked:el.checked;if(checked||el.dataset.explicitBoolean==='true'||k==='PreserveThinking')params[k]=checked;}else if(el.multiple){params[k]=Array.from(el.selectedOptions).map(x=>x.value).join(',');}else if(el.value!==''){params[k]=el.dataset.booleanSelect==='true'?el.value==='true':(el.type==='number'||el.dataset.valueType==='number')?Number(el.value)+(el.dataset.idleSessions==='true'?1:0):el.value;}});for(const key of ['StageLayers','TensorSplit'])if(params[key])params[key]=params[key].split(',').map(x=>Number(x.trim()));const raw=root.querySelector('[data-native]');if(raw&&!raw.checkValidity())throw Error(raw.validationMessage);if(raw?.value.trim()){const args=JSON.parse(raw.value);if(!Array.isArray(args))throw Error(tr('原生参数必须为 JSON 数组','Native arguments must be a JSON array'));params.WorkerArgs=args;}return {schema_version:1,parameters:params};}
+  const cudaGraphFlag='--cuda-graph-allowance-mib';
+  function cudaGraphAllowanceControl(parent,raw){
+    const key='CudaGraphAllowanceMiB';
+    const input=field(parent,{},key,'CUDA Graph 预留 · MiB','CUDA Graph allowance · MiB','number',null,[
+      '为 CUDA Graph 驱动状态预留显存。留空或填 0 由 NInfer 自动规划。',
+      'Reserve GPU memory for CUDA Graph driver state. Leave blank or enter 0 for NInfer automatic planning.'
+    ]);
+    input.dataset.uiOnly='true';input.max='999999';input.placeholder=tr('自动','Auto');
+    const error=tr('原生参数须为 JSON 字符串数组，CUDA Graph 预留只能设置一次，且为 0–999999 的整数。','Native options must be a JSON string array. Set CUDA Graph allowance once, using an integer from 0 to 999999.');
+    function parse(){
+      const args=JSON.parse(raw.value.trim()||'[]');
+      if(!Array.isArray(args)||args.some(value=>typeof value!=='string'))throw Error(error);
+      const index=args.indexOf(cudaGraphFlag);
+      if(index>=0&&(!/^\d{1,6}$/.test(args[index+1]??'')||args.indexOf(cudaGraphFlag,index+1)>=0))throw Error(error);
+      return {args,index};
+    }
+    function read(){
+      try{
+        const {args,index}=parse();
+        input.value=index<0?'':args[index+1];
+        raw.setCustomValidity('');
+      }catch{
+        input.value='';
+        raw.setCustomValidity(error);
+      }
+      dependency(key,raw.validity.valid,error);
+      applyConfigurationLock();
+    }
+    function write(){
+      if(configurationLocked())return;
+      if(!input.checkValidity()){raw.setCustomValidity(input.validationMessage);return;}
+      try{
+        const {args,index}=parse();
+        const value=input.value===''?[]:[cudaGraphFlag,String(input.valueAsNumber)];
+        args.splice(index<0?args.length:index,index<0?0:2,...value);
+        raw.value=JSON.stringify(args);
+        raw.setCustomValidity('');
+      }catch{read();}
+    }
+    for(const event of ['input','change']){
+      raw.addEventListener(event,read);
+      input.addEventListener(event,write);
+    }
+    read();
+  }
   function elasticControls(parent,p,raw){
     const section=make('section',{class:'l-elastic l-wide','data-elastic-controls':''});
     section.append(make('h3',{class:'s-title'},tr('专家缓存','Expert cache')));
@@ -665,9 +741,22 @@
     dependency('DiskMiB',disk,tr('先开启 canonical SSD 缓存。','Enable canonical SSD cache first.'));
     if(get('DiskPath'))get('DiskPath').required=disk||activationDisk;
     for(const key of ['VisionTokens','VisionResidency'])dependency(key,vision,tr('先开启图像输入。','Enable vision input first.'));
-    dependency('ThinkingBudget',get('ThinkingMode')?.value!=='off',tr('默认思考模式已关闭；重新开启或选择默认后可设置预算。','Default thinking is off. Select on or default to set a budget.'));
-    for(const option of get('ReasoningEffort')?.options||[])if(option.value==='none'&&get('Backend').value==='polystrata')option.disabled=get('ThinkingMode')?.value!=='off';
-    dependency('ReasoningEffort',get('ThinkingMode')?.value!=='off',tr('默认思考模式已关闭；选择默认后可设置思考强度。','Default thinking is off. Select default to set reasoning effort.'));
+    const thinking=get('ThinkingMode')?.value==='on';
+    for(const key of ['ThinkingBudget','ReasoningEffort'])dependency(key,thinking,tr('先开启思考。','Enable thinking first.'));
+    const thinkingWarning=root.querySelector('[data-thinking-worker-warning]');
+    if(thinkingWarning){
+      const oldWorker=workerContract?.worker?.explicit_thinking_switches===false;
+      const blocked=oldWorker&&(thinking||get('PreserveThinking')?.value==='false');
+      const reason=tr('当前 NInfer 后端不支持在启动时显式开启思考或关闭历史思考保留。请更新后端，或改选可用设置。','This NInfer worker cannot explicitly enable thinking or disable reasoning history at startup. Update the worker or choose supported settings.');
+      thinkingWarning.hidden=!blocked;
+      thinkingWarning.textContent=blocked?reason:'';
+      for(const [key,value] of [['ThinkingMode','on'],['PreserveThinking','false']]){
+        const input=get(key);
+        const option=Array.from(input.options).find(item=>item.value===value);
+        if(option)option.disabled=oldWorker;
+        input.setCustomValidity(oldWorker&&input.value===value?reason:'');
+      }
+    }
     const history=!!get('Lrfu')?.checked;
     for(const key of ['LrfuLambda','LrfuTopFraction'])dependency(key,history,tr('先开启历史累计。','Enable LRFU history first.'));
     const fraction=get('LrfuTopFraction');if(fraction)fraction.setCustomValidity(fraction.value!==''&&Number(fraction.value)<=0?tr('候选比例必须大于 0。','The reward fraction must be greater than 0.'): '');
@@ -702,6 +791,8 @@
       const metadata=get('LayerwiseMetadataMiB');
       if(metadata)metadata.placeholder=retention?.metadata_default==='auto'?tr('自动','Auto'):'';
     }
+    const staging=get('LayerwiseStagingMiB');
+    if(staging&&profile?.staging_default==='auto')staging.placeholder=tr('自动','Auto');
     const profiles=layerwise?(profile?.speculative||{}):(info.speculative_capabilities?.[backend]||{none:{},...(backend==='ninfer'?{mtp:{max_draft_tokens:15,adaptive:true,ngram:true,max_concurrency:8,max_devices:8}}:{})});
     const baseCap=profiles[mode]||{},historyDefault=mtpHistoryDefault(baseCap),selectedHistory=get('LayerwiseMtpHistory')?.value||historyDefault;
     const historyInput=get('LayerwiseMtpHistory');if(historyInput){historyInput.required=layerwise&&mode==='mtp'&&!historyDefault;const blank=[...historyInput.options].find(option=>!option.value);if(blank)blank.textContent=historyDefault?tr('后端默认：','Worker default: ')+historyDefault:tr('请选择，无默认值','Choose; no default');}
@@ -717,11 +808,35 @@
     dependency('DraftModel',enabled&&['llamacpp','polystrata'].includes(backend),tr('NInfer 使用模型内置草稿组件；llama.cpp 需先选择草稿方式。','NInfer uses an embedded draft component. Select a draft method for llama.cpp first.'));
     if(get('DraftModel'))get('DraftModel').required=enabled&&cap.draft_asset==='required_gguf';
     const selectedGpu=get('Gpu'),selectedCount=selectedGpu?.multiple?selectedGpu.selectedOptions.length:(selectedGpu?.value||'').split(',').filter(Boolean).length;
+    const placement=get('VisionResidency'),overlay=placement?.querySelector('option[value=overlay]');
+    if(overlay){
+      const reason=selectedCount>1?tr('GPU Overlay 仅支持单卡。','GPU Overlay requires a single GPU.'):
+        workerContract?.worker?.vision_overlay===false?tr('所选 NInfer 后端不支持 GPU Overlay。','The selected NInfer worker does not support GPU Overlay.'):'';
+      overlay.disabled=!!reason;
+      placement.setCustomValidity(vision&&placement.value==='overlay'?reason:'');
+    }
+    const embeddingPlacement=get('EmbeddingPlacement');
+    if(backend==='ninfer'&&embeddingPlacement){
+      const host=embeddingPlacement.querySelector('option[value=ram]');
+      const locked=configurationLocked();
+      const selected=embeddingPlacement.value==='ram';
+      const supported=workerContract?.worker?.host_embedding===true;
+      host.disabled=!supported&&!(locked&&selected);
+      host.textContent=host.disabled?tr('RAM（需后端支持）','RAM (requires worker support)'):'RAM';
+      embeddingPlacement.setCustomValidity(selected&&workerContract&&host.disabled
+        ? tr('所选 NInfer 后端不支持将文本嵌入表放在 RAM。','The selected NInfer worker does not support host embeddings.'):'');
+    }
     const specReason=(layerwise&&(workerBlocks()||cap.available!==true))?(workerError||tr('正在读取所选 worker 的实际能力…','Reading the selected worker capabilities…')):enabled&&(!profiles[mode]||Number(get('Concurrency')?.value||1)>(cap.max_concurrency||profile?.max_concurrency||1)||selectedCount>(cap.max_devices||profile?.max_devices||1))?
       tr('当前草稿方式不支持所选并发或显卡数量。','The selected draft method does not support this concurrency or GPU count.'):'';
     get('SpeculativeMode')?.setCustomValidity(specReason);
     for(const option of get('SpeculativeMode')?.options||[]){const c=profiles[option.value];option.disabled=!c||layerwise&&c.available!==true||(option.value==='guess'&&!layerwise)||(option.value!=='none'&&(Number(get('Concurrency')?.value||1)>(c.max_concurrency||profile?.max_concurrency||1)||selectedCount>(c.max_devices||profile?.max_devices||1)));}
     const historyChoice=get('LayerwiseMtpHistory');
+    if(historyChoice){
+      const defaultOption=Array.from(historyChoice.options).find(option=>option.value===baseCap.default_history_policy);
+      historyChoice.options[0].textContent=defaultOption
+        ? tr('自动 · '+defaultOption.textContent,'Auto · '+defaultOption.textContent)
+        : tr('请选择历史来源','Choose a history source');
+    }
     historyChoice?.setCustomValidity(layerwise&&mode==='mtp'&&historyChoice.value&&!baseCap.history_policies?.includes(historyChoice.value)?tr('此 worker 未验证所选 MTP 历史策略；当前选择已保留。','This worker does not qualify the selected MTP history policy; your selection is retained.'):'');
     for(const option of historyChoice?.options||[])option.disabled=layerwise&&mode==='mtp'&&!!option.value&&!baseCap.history_policies?.includes(option.value);
     syncRecallOptions();
@@ -774,8 +889,9 @@
 
   function templateFileField(parent,p){
     const advanced=make('details',{class:'l-advanced l-wide'});advanced.append(make('summary',{},tr('高级 · 自定义聊天模板','Advanced · Custom chat template')));const grid=make('div',{class:'l-fields l-template-fields'});advanced.append(grid);parent.append(advanced);
-    const input=field(grid,p,'ChatTemplateFile','模板文件（可选）','Template file (optional)','text',null,['留空使用模型与引擎默认模板。只选择模板文件，不在页面中编辑模板。','Leave empty to use the model and engine default. Choose a template file; template editing is not provided here.']);input.closest('label').classList.add('l-wide');
-    const row=inputActions(input),browse=make('button',{type:'button',class:'s-button','data-browse-template':''},tr('选择…','Choose…')),reset=make('button',{type:'button',class:'s-button','data-reset-template':''},tr('恢复默认','Use default'));
+    const input=field(grid,p,'ChatTemplateFile','模板文件（可选）','Template file (optional)','text',null,['可选择 Jinja 文件覆盖内置聊天模板。','Select a Jinja file to override the built-in chat template.']);input.closest('label').classList.add('l-wide');
+    input.placeholder=tr('使用内置聊天模板','Use built-in chat template');
+    const row=inputActions(input),browse=make('button',{type:'button',class:'s-button','data-browse-template':''},tr('选择…','Choose…')),reset=make('button',{type:'button',class:'s-button','data-reset-template':''},tr('使用内置模板','Use built-in template'));
     browse.onclick=async()=>{if(pickingModel)return;pickingModel=true;browse.disabled=true;try{const result=await api('browse-template',{backend:p.Backend,current_path:input.value||p.Model||''},315000);if(result.path&&input.isConnected){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));}}catch(error){showError(error);}finally{pickingModel=false;browse.disabled=false;}};
     reset.onclick=()=>{input.value='';input.dispatchEvent(new Event('input',{bubbles:true}));};row.append(browse,reset);
     if(info.native_picker===false)browse.hidden=true;
@@ -915,7 +1031,7 @@
       finally{pickingModel=false;other.disabled=false;}
     };
     browse.onclick = async () => {
-      if(pickingModel || busy) return;
+      if(pickingModel || busy || configurationLocked()) return;
       pickingModel = true; browse.disabled = true;
       const original = input.value;
       browse.textContent = tr('等待选择…','Waiting…');
@@ -927,11 +1043,18 @@
         if(!response.ok) throw Error(result.error || 'HTTP '+response.status);
         if(result.path) {
           rememberModel(p.Backend,result.path);
-          if(input.isConnected && input.value === original){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));refreshRecent();message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));}
+          if(!configurationLocked() && input.isConnected && input.value === original){input.value=result.path;input.dispatchEvent(new Event('input',{bubbles:true}));refreshRecent();message(tr('已选择模型；下次启动生效。','Model selected; applies on next launch.'));}
           else message(tr('已加入该引擎的最近选择列表。','Added to the recent models for that backend.'));
         } else message(tr('已取消，原模型保持不变。','Cancelled; the original model is unchanged.'));
       } catch(error) {message(error.message,true);}
-      finally {pickingModel=false;root.querySelectorAll('[data-browse-model]').forEach(button=>{button.disabled=false;button.textContent=tr('选择模型…','Choose model…');});}
+      finally {
+        pickingModel=false;
+        root.querySelectorAll('[data-browse-model]').forEach(button=>{
+          if(lockedControls.has(button))lockedControls.set(button,false);
+          button.disabled=configurationLocked();
+          button.textContent=tr('选择模型…','Choose model…');
+        });
+      }
     };
     parent.append(box);
   }
@@ -1007,6 +1130,7 @@
     const log=side.querySelector('.l-log');if(log)side.insertBefore(panel,log);else side.append(panel);
   }
   function render(p){
+    p=migrateLegacyEmbedding(p);
     if(configLocked&&runningParameters)p=runningParameters;
     // Migrate old templates in memory; only canonical fields are submitted.
     p={...p,SpeculativeMode:p.SpeculativeMode??(p.MtpEnabled===false?'none':Number(p.MtpDrafts)>0?'mtp':'none'),
@@ -1025,7 +1149,9 @@
       DeviceProfile:'off',LogLevel:'info',QueryMaxTokens:n?0:512,ReplayMaxTokens:2048};
     for(const [key,value] of Object.entries(concreteDefaults))if(p[key]===undefined||p[key]===null||p[key]==='')p[key]=value;
     if(p.RetainedSessions===undefined||p.RetainedSessions===null||p.RetainedSessions==='')p.RetainedSessions=poly?Math.max(4,Number(p.Concurrency)+1):4;
-    if(!p.ThinkingMode||p.ThinkingMode==='default')p.ThinkingMode=(n||rad)?'default':poly?(p.ReasoningEffort==='none'?'off':'on'):'off';
+    if(p.ReasoningEffort==='none'||(rad&&p.ReasoningEffort==='minimal')){
+      p.ThinkingMode='off';delete p.ReasoningEffort;
+    }else if(!p.ThinkingMode||(p.ThinkingMode==='default'&&(l||poly)))p.ThinkingMode=l?'off':'on';
     if(poly&&!p.ReasoningEffort)p.ReasoningEffort='medium';
     if(poly&&p.ReasoningEffort==='high')p.ReasoningEffort='xhigh';
     if(poly&&['mtp','guess'].includes(p.SpeculativeMode))p.DraftPolicy='adaptive';
@@ -1116,7 +1242,7 @@
     field(fields,p,'Context','最大上下文 · tokens','Context limit · tokens','number');
     const outputLimit=field(fields,p,'MaxTokens','默认最大输出 · tokens','Default output limit · tokens','number',null,['聊天请求可以覆盖默认输出预算。温度、top-p 等采样参数由聊天请求设置。','Chat requests can override the default output budget. Temperature, top-p and other sampling controls are set by chat requests.']);
     const outputMode=make('select',{'data-output-mode':'','aria-label':tr('输出上限模式','Output limit mode')});
-    for(const [value,label] of [['unlimited',tr('不限制','Unlimited')],['limited',tr('指定上限','Token limit')]])outputMode.append(make('option',{value},label));
+    for(const [value,label] of [['unlimited',tr('不单设输出上限','No separate output cap')],['limited',tr('指定上限','Token limit')]])outputMode.append(make('option',{value},label));
     outputMode.value=p.MaxTokens!==''&&Number(p.MaxTokens)===0?'unlimited':'limited';
     outputLimit.before(outputMode);outputLimit.hidden=outputMode.value==='unlimited';
     outputLimit.addEventListener('input',()=>{outputMode.value=outputLimit.value!==''&&Number(outputLimit.value)===0?'unlimited':'limited';outputLimit.hidden=outputMode.value==='unlimited';});
@@ -1215,8 +1341,8 @@
     layerwise.append(layerwiseAdvanced.parentElement);
     const drafts=make('div',{class:'l-recall-drafts l-wide','data-layerwise-drafts':''});layerwise.append(drafts);
     field(drafts,p,'LayerwiseMtpHistory','MTP 历史来源','MTP history','text',[
-      ['',tr('请选择，无默认值','Choose; no default')],['upstream-global',tr('上游全局 · 私有探测','Upstream global · private probe')],['first-layer',tr('首个目标层 · fresh Q','First target layer · fresh Q')]
-    ],['两者的主模型均使用 fresh-Q 分层召回，此选项只决定草稿 OWN KV 的历史 ID。NInfer 默认 first-layer；留空使用所选 worker 的默认，显式值保持不变。','Both target paths use fresh-Q layerwise recall. This choice controls history IDs in draft-owned KV; NInfer defaults to first-layer. Leave blank for the selected worker default; explicit choices are preserved.']);
+      ['',tr('请选择历史来源','Choose a history source')],['upstream-global',tr('上游全局 · 私有探测','Upstream global · private probe')],['first-layer',tr('首个目标层 · fresh Q','First target layer · fresh Q')]
+    ],['两种选项都使用 fresh-Q 分层召回。此设置决定草稿 OWN KV 从哪里读取历史 ID。有可用的自动选项时，下拉列表会显示实际来源。','Both choices use fresh-Q layerwise recall. This sets where draft-owned KV reads history IDs. When automatic selection is available, the list names the source.']);
     drafts.append(make('p',{class:'l-recall-description','data-layerwise-draft-note':''}));
     const retention=recallSection('历史保留','History retention',
       '设置始终保护的开头、最近内容及空闲会话数量。会话保留仍受共享内存预算限制。',
@@ -1262,30 +1388,40 @@
       ['Inkling 2 Mini dSpark、Gemma 4 MTP 和 llama.cpp DFlash2 需要配套草稿 GGUF。Qwen MTP 和 NInfer 使用内置草稿。','Inkling 2 Mini dSpark, Gemma 4 MTP and llama.cpp DFlash2 require matching draft GGUFs. Qwen MTP and NInfer use embedded drafts.'],n||rad);
     if(!n&&!rad&&info.native_picker!==false){const row=inputActions(draftModel),choose=make('button',{type:'button',class:'s-button l-secondary'},tr('选择文件','Choose file'));row.append(choose);choose.onclick=async()=>{try{const result=await api('browse-model',{backend:'llamacpp',current_path:draftModel.value});if(result.path){draftModel.value=result.path;draftModel.dispatchEvent(new Event('change',{bubbles:true}));}}catch(e){message(e.message,true);}};}
     if(n)field(panels[1],p,'FastPrefill','启用快速预填充','Enable fast prefill','checkbox',null,['支持 int8、rk8v4、rk4v4、rk4v4-e8、rk2v4-e8；还需模型支持。与 MTP、普通预填充块大小分别设置。','Supports int8, rk8v4, rk4v4, rk4v4-e8 and rk2v4-e8; model support is also required. Independent of MTP and the standard prefill chunk size.'],!n);
-    const thinking=field(panels[3],p,'ThinkingMode','默认思考模式','Default thinking mode','text',[[(n||rad)?'default':'on',(n||rad)?tr('跟随模型','Model default'):tr('开启','On')],['off',tr('关闭','Off')]],['需要模型与模板支持。聊天请求中的显式设置优先。','Requires model/template support. Explicit chat settings take priority.']);
+    const thinkingOptions=[['on',tr('开启','On')],['off',tr('关闭','Off')]];
+    if(p.ThinkingMode==='default')thinkingOptions.unshift(['default',tr('请选择开启或关闭','Choose On or Off')]);
+    const thinking=field(panels[3],p,'ThinkingMode','思考','Thinking','text',thinkingOptions,['这是服务的启动设置。聊天请求可单独覆盖。开启思考需要当前模型和聊天模板支持。','This is the startup setting. A chat request can override it. Thinking requires a compatible model and chat template.']);
+    if(p.ThinkingMode==='default')thinking.options[0].disabled=true;
     const thinkingBudget=field(panels[3],p,'ThinkingBudget','默认思考预算 · tokens','Default thinking budget · tokens','number',null,poly?['0：根据输出上限自动给答案留空间；正数：思考 token 上限，也受总输出预算约束。','0: automatically reserve answer space within the output limit. Positive values cap reasoning tokens, subject to the total output budget.']:['0：不设置单独的思考限额，仍受总输出预算约束。正数：思考 token 上限。','0: no separate reasoning cap; the total output budget still applies. Positive values cap reasoning tokens.']);
     thinkingBudget.required=true;
     field(panels[3],p,'ReasoningEffort','默认思考强度（可选）','Default reasoning effort (optional)','text',[
-      ...(!poly?[['',tr('不附加强度指令','No additional effort instruction')]]:[]),...(poly?['none','low','medium','xhigh']:['none','minimal','low','medium','high','xhigh','max']).map(x=>[x,x])
+      ...(!poly?[['',tr('不设置强度','No effort override')]]:[]),...(poly?['low','medium','xhigh']:rad?['low','medium','high','xhigh','max']:['minimal','low','medium','high','xhigh','max']).map(x=>[x,x])
     ],['默认思考强度，具体支持取决于模型；与思考 token 预算分别设置。','Default reasoning effort; supported levels depend on the model. Separate from the thinking-token budget.']);
     if(n){
-      const preserve=field(panels[3],{PreserveThinking:p.PreserveThinking===true?'true':'false'},'PreserveThinking','历史思考','Previous reasoning','text',[['true',tr('开启','On')],['false',tr('跟随模型','Model default')]],['当前 NInfer 启动接口只提供强制保留开关；跟随模型不等于关闭。聊天请求仍可单独覆盖。','NInfer only provides a force-preserve startup switch. Model default does not mean off. Chat requests can override it.']);preserve.dataset.booleanSelect='true';
+      const preserve=field(panels[3],{PreserveThinking:p.PreserveThinking===true?'true':'false'},'PreserveThinking','保留历史思考','Preserve previous reasoning','text',[['true',tr('开启','On')],['false',tr('关闭','Off')]],['控制后续提示是否保留已结束轮次的思考内容。聊天请求可单独覆盖。','Control whether later prompts retain reasoning from finished turns. A chat request can override it.']);preserve.dataset.booleanSelect='true';
+      panels[3].append(make('p',{class:'l-error l-wide','data-thinking-worker-warning':'',role:'status',hidden:''}));
     }else{
     field(panels[3],p,'PreserveThinking','保留历史思考','Preserve previous reasoning','checkbox',null,poly?['保留客户端回传的已结束轮次思考；内置聊天页自动回传。不会按回答文本猜测或补回缺失思考。','Retain reasoning supplied by the client. Built-in chat sends it automatically; missing reasoning is never guessed from answer text.']:['在后续提示中保留已结束轮次的 assistant 思考内容。','Retain closed-turn assistant reasoning in later prompts.']);
     }
     field(panels[4],p,'Vision','启用图像输入','Enable vision','checkbox',null,['需要模型及配套资源支持','Requires compatible model and resources']);
-    field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',[['resident','GPU'],['cpu','CPU']],['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
+    field(panels[4],p,'VisionTokens','图像 token 上限（可选）','Image token limit (optional)','number',null,['开启图像输入时生效。','Applies when vision input is enabled.']);
+    const placements=[['resident',n?tr('GPU 常驻','GPU resident'):'GPU'],['cpu','CPU']];
+    if(n)placements.splice(1,0,['overlay','GPU Overlay']);
+    field(panels[4],{VisionResidency:'resident',...p},'VisionResidency','图像编码器存放位置','Vision encoder placement','text',placements,
+      n?['GPU Overlay 在处理图片时临时借用模型显存，需要支持该模式的 NInfer 和单张 GPU。','GPU Overlay temporarily borrows model VRAM for image encoding. Requires a compatible NInfer worker and one GPU.']:
+      ['开启图像输入时生效；关闭后保留原选择。','Applies when vision input is enabled; the selection is retained when off.']);
     templateFileField(panels[4],p);
     field(panels[5],{ListenHost:'127.0.0.1',...p},'ListenHost','监听地址','Listen address','text',[['127.0.0.1',tr('127.0.0.1 · 仅本机','127.0.0.1 · This computer')],['0.0.0.0',tr('0.0.0.0 · 所有网卡','0.0.0.0 · All interfaces')]],['选择所有网卡后，其他设备可通过本机 IP 和端口访问推理服务','All interfaces allows other devices to access inference through this computer’s IP and port']);field(panels[5],p,'Port','服务端口','Service port','number');
     const concurrency=field(panels[5],p,'Concurrency','同时处理的请求数（可选）','Simultaneous requests (optional)','number',null,(n||rad)?['范围 1–8；留空为 1。并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. More concurrent requests require more KV and VRAM.']:['范围 1–8；留空为 1。当前控制台使用单卡；并发增加会提高 KV 和显存需求。','Range 1–8; empty uses 1. This console uses one GPU; more concurrent requests require more KV and VRAM.']);concurrency.min='1';concurrency.max='8';
     credentialField(panels[5],p);
     const serviceAdvanced=make('details',{class:'l-advanced l-wide'});serviceAdvanced.append(make('summary',{},tr('高级 · 服务标识与日志','Advanced · Service identity & logs')));const serviceFields=make('div',{class:'l-fields l-service-fields'});serviceAdvanced.append(serviceFields);panels[5].append(serviceAdvanced);
-    field(serviceFields,p,'ModelAlias','对外模型名（可选）','Served model name (optional)','text',null,poly?['供 API 客户端使用；留空使用 kvmem-polystrata-qwen35。','API model name; empty uses kvmem-polystrata-qwen35.']:['供 API 客户端使用的稳定名称；留空沿用模型名称。','A stable name for API clients; leave empty to inherit the model name.']);
+    const alias=field(serviceFields,p,'ModelAlias','API 模型别名（可选）','API model alias (optional)','text',null,['填写客户端要使用的固定名称。留空时，启动后在监控里查看服务名称。','Enter a stable name for API clients. When blank, see the served name in the monitor after startup.']);
+    alias.placeholder=tr('未设置别名','No alias configured');
     field(serviceFields,p,'LogLevel','日志级别','Log level','text',[['info','Info'],['debug','Debug'],['trace','Trace'],['warning','Warning'],['error','Error'],['off',tr('关闭日志','Off')]],['通常使用 Info；排查问题时可临时选择 Debug。','Use Info normally; select Debug temporarily for troubleshooting.']);
     if(n){
       const ngram=field(panels[1],p,'NgramDrafts','N-gram 推测 token 数','N-gram draft tokens','number',null,['依赖支持 N-gram 的草稿方式；0 或留空关闭。Layerwise 的宽度及并发上限来自当前 worker，超限保留原值并拒绝启动。','Requires a draft method supporting N-gram. 0 or empty disables it. Layerwise width and concurrency limits come from the selected worker; an excessive value is retained and blocks launch.']);ngram.max='63';
       const minMatch=field(panels[1],p,'NgramMinMatch','N-gram 最短匹配','N-gram minimum match','number',null,['启用 N-gram 时生效，范围 4–64。','Applies when N-gram is enabled; range 4–64.']);minMatch.min='4';minMatch.max='64';
-      field(panels[1],p,'DeviceProfile','设备性能配置','Device profile','text',[['off',tr('关闭','Off')],['auto',tr('自动','Auto')]]);
+      field(panels[1],p,'DeviceProfile','设备性能配置','Device profile','text',[['off',tr('关闭','Off')],['auto',tr('按显卡自动选择','Select by GPU')]]);
 
     }
     if(poly||l){
@@ -1325,10 +1461,14 @@
     const worker=field(ng,p,'Worker','后端程序','Backend executable','text',null,
       detected?.available?['留空使用已检测到的程序：'+detected.path,'Leave empty to use the detected executable: '+detected.path]:['未检测到后端程序，请填写已安装程序的完整路径。','No backend executable detected. Enter the full path to an installed executable.']);
     worker.placeholder=tr('自动检测','Auto-detect');worker.closest('label').classList.add('l-wide');
+    if(n||rad){
+      const note=n?['将输入 token 的嵌入表放在 RAM，GPU 经 PCIe 读取。','Put the input token embedding table in RAM for the GPU to read over PCIe.']:
+        ['RAM 可为视觉和 KV 释放显存。','RAM frees GPU memory for vision and KV.'];
+      field(panels[0],{EmbeddingPlacement:'vram',...p},'EmbeddingPlacement','文本嵌入表位置','Text embedding placement','text',[['vram','GPU'],['ram','RAM']],note);
+    }
     if(rad){
       field(panels[4],{CpuThreads:2,...p},'CpuThreads','CPU 编码线程数','CPU encoder threads','number');
       field(panels[4],{VisionCacheMiB:256,...p},'VisionCacheMiB','图片编码缓存 MiB','Image embedding cache MiB','number',null,['0 关闭；包含图片身份数据，独立于 KV 缓存预算。','0 disables; includes image identity data and has a separate budget from KV.']);
-      field(panels[0],{EmbeddingPlacement:'vram',...p},'EmbeddingPlacement','文本嵌入表位置','Text embedding placement','text',[['vram','GPU'],['ram','RAM']],['RAM 可为视觉和 KV 释放显存。','RAM frees GPU memory for vision and KV.']);
       field(panels[0],{WeightPlacement:'all_vram',...p},'WeightPlacement','模型权重位置','Model weight placement','text',[['all_vram','GPU'],['layer_offload',tr('主存卸载','RAM offload')]],['主存卸载需要足够的 RAM，推理速度取决于 GPU 连接带宽。','RAM offload requires available RAM; speed depends on the GPU link.']);
       field(panels[0],{WeightHostMiB:0,...p},'WeightHostMiB','模型权重主存预算 · MiB','Model weight RAM budget · MiB','number',null,['主存卸载时填写；与 KV 主存预算分开。','Set for RAM offload; separate from the KV host budget.']);
       for(const [key,zh,en] of [['RadianceHome','Radiance 资源目录','Radiance resource directory'],['RocmPath','ROCm 运行库目录','ROCm runtime directory']])field(ng,p,key,zh,en);
@@ -1359,6 +1499,7 @@
     const raw=make('textarea',{'data-native':'',rows:'4',spellcheck:'false','aria-label':tr('原生选项 · JSON 参数数组','Native options · JSON argument array')});raw.value=JSON.stringify(p.WorkerArgs||[]);nativeLabel.append(raw);
     help(nativeTitle,tr('原生启动参数','Native launch arguments'),tr('仅用于界面未提供的选项。弹性专家等常用设置请使用对应页签；此处保留完整参数供高级检查。允许的选项：','Use for options without a dedicated control. Configure common settings such as elastic experts in their tabs; the full arguments remain available here for advanced inspection. Allowed options: ')+(info.native_options[b].join(', ')||tr('无','None')),raw);
     argumentsPanel.grid.append(nativeLabel);form.append(native);
+    if(n&&info.native_options.ninfer?.includes(cudaGraphFlag))cudaGraphAllowanceControl(panels[1],raw);
     if(poly)elasticControls(panels[7],p,raw);
     const actions=make('div',{class:'l-actions l-draft-actions'});const save=make('button',{type:'button',class:'s-button','data-action':'template'},tr('另存为模板','Save as template'));const preview=make('button',{type:'button',class:'s-button','data-action':'preview'},tr('检查配置','Check configuration'));actions.append(preview,save);heading.append(actions);const output=make('pre',{class:'l-result l-notice','data-launch-message':'','aria-live':'polite'});heading.after(output);
     if(info.script_export_version){const generate=make('button',{type:'button',class:'s-button','data-action':'export'},tr('生成启动脚本','Generate launch script'));generate.onclick=exportDialog;actions.append(generate);}
@@ -1421,14 +1562,22 @@
     const gpu=root.querySelector('[data-param=Gpu]'),selection=gpu?.multiple?Array.from(gpu.selectedOptions).map(x=>x.value):(gpu?.value||'').split(',').filter(Boolean);
     const tensor=root.querySelector('[data-param=TensorParallel]');
     const layerwise=root.querySelector('[data-param=RecallStrategy]')?.value==='layerwise';
-    const unavailable=layerwise||selection.length!==1||(tensor?.checked&&!tensor.disabled);
-    button.disabled=busy||configurationLocked()||runtime?.budget_planning||unavailable;
-    button.dataset.disabledReason=layerwise?tr('分层召回需手动设置预算；尚无独立自动预算报告。','Set the layerwise budget explicitly; its automatic budget report is not qualified.'):unavailable?tr('请选择一张显卡；自动调整暂支持 NInfer 单卡。','Select one GPU; automatic adjustment currently supports single-GPU NInfer.'):'';
+    const unsupported=layerwise&&currentWorkerProfile()?.budget_planning_version!==1;
+    const unavailable=selection.length!==1||(tensor?.checked&&!tensor.disabled);
+    button.disabled=busy||configurationLocked()||runtime?.budget_planning||unavailable||unsupported;
+    button.dataset.disabledReason=unsupported?tr('所选 worker 需支持分层召回自动预算。','The selected worker must support layerwise automatic budget planning.'):unavailable?tr('请选择一张显卡；自动调整暂支持 NInfer 单卡。','Select one GPU; automatic adjustment currently supports single-GPU NInfer.'):'';
     button.textContent=budgetPending?tr('测算中…','Planning…'):tr('自动调整','Auto adjust');
     status.hidden=!budgetAdjustment;status.classList.toggle('l-error',budgetAdjustment?.kind==='error');
     if(!budgetAdjustment)return;
     if(budgetPending)status.textContent=tr(`正在加载模型并测算… ${Math.floor((Date.now()-budgetAdjustment.started)/1000)} 秒`,`Loading model and planning… ${Math.floor((Date.now()-budgetAdjustment.started)/1000)} s`);
-    else if(budgetAdjustment.kind==='success')status.textContent=tr(`已调整为 ${budgetAdjustment.budget.toLocaleString()} · 耗时 ${(budgetAdjustment.elapsed/1000).toFixed(1)} 秒；待启动验证。`,`Set to ${budgetAdjustment.budget.toLocaleString()} · ${(budgetAdjustment.elapsed/1000).toFixed(1)} s; startup validation pending.`);
+    else if(budgetAdjustment.kind==='success'){
+      const {budget,elapsed,adjustments}=budgetAdjustment;
+      const labels={Reserve:tr('生成预留','Gen reserve'),Prefill:tr('预填充','Prefill')};
+      const settings=adjustments.map(([name,requested,effective])=>
+        `${labels[name]} ${requested.toLocaleString()} → ${effective.toLocaleString()}`);
+      const summary=tr(`已调整为 ${budget.toLocaleString()} · 耗时 ${(elapsed/1000).toFixed(1)} 秒；待启动验证。`,`Set to ${budget.toLocaleString()} · ${(elapsed/1000).toFixed(1)} s; startup validation pending.`);
+      status.textContent=[summary,...settings].join(' · ');
+    }
     else status.textContent=budgetAdjustment.message;
   }
   async function adjustBudget(){
@@ -1436,18 +1585,19 @@
     let timer;
     try{
       const configuration=launchData(),key=JSON.stringify(configuration);
-      const {Prefill:prefill,Reserve:reserve}=configuration.parameters;
-      if(Number.isFinite(prefill)&&Number.isFinite(reserve)&&prefill>reserve)throw Error(tr(
-        `Prefill 不能超过 Gen Reserve。当前 Prefill 为 ${prefill.toLocaleString()}，Gen Reserve 为 ${reserve.toLocaleString()}。请先修改其中一项，自动调整只修改 Budget。`,
-        `Prefill (${prefill.toLocaleString()}) cannot exceed Gen Reserve (${reserve.toLocaleString()}). Adjust either setting first. Auto adjustment changes Budget only.`
-      ));
       busy=true;budgetPending=true;budgetAdjustment={started:Date.now()};applyConfigurationLock();renderMemoryRecovery();renderBudgetAdjustment();
       timer=setInterval(renderBudgetAdjustment,1000);
       const result=await api('adjust-budget',configuration,240000);
       if(JSON.stringify(launchData())!==key)throw Error(tr('设置已改变，测算结果未应用；请重新测算。','Settings changed; the result was not applied. Run adjustment again.'));
       const input=root.querySelector('[data-param=Budget]');
       input.value=String(result.changes.Budget);input.dispatchEvent(new Event('input',{bubbles:true}));
-      budgetAdjustment={kind:'success',budget:result.changes.Budget,elapsed:result.elapsed_ms};
+      const adjustments=[];
+      for(const [name,effective] of [['Reserve',result.reserve],['Prefill',result.prefill]]){
+        const requested=configuration.parameters[name];
+        if(Number.isFinite(requested)&&Number.isFinite(effective)&&requested!==effective)
+          adjustments.push([name,requested,effective]);
+      }
+      budgetAdjustment={kind:'success',budget:result.changes.Budget,elapsed:result.elapsed_ms,adjustments};
     }catch(error){budgetAdjustment={kind:'error',message:error.message||String(error)};}
     finally{clearInterval(timer);budgetPending=false;busy=false;applyConfigurationLock();updateStatus(runtime);renderBudgetAdjustment();}
   }

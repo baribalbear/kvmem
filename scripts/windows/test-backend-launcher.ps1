@@ -54,7 +54,7 @@ try {
             try { $null = & $launcher @common -Backend $backend -Model $model @conflict } catch { $rejected = $true }
             if (!$rejected) { throw 'Accepted an incompatible scoring combination' }
         }
-        if (@($defaults.argv | Where-Object { $_ -match '^--(enable-thinking|no-think(ing)?)$' }).Count) { throw 'Default thinking must inherit the native default' }
+        if (@($defaults.argv | Where-Object { $_ -match '^--(thinking|enable-thinking|no-think(ing)?)$' }).Count) { throw 'Legacy default thinking must omit native overrides' }
         $limits = & $launcher @common -Backend $backend -Model $model -QueryMaxTokens 160 -QueryReplayMaxTokens 320 | ConvertFrom-Json
         foreach ($pair in @(@('--kvmem-query-max-tokens','160'), @('--kvmem-query-replay-max-tokens','320'))) {
             if ($limits.argv[[array]::IndexOf($limits.argv,$pair[0])+1] -ne $pair[1]) { throw 'Query/replay limit lost in launch plan' }
@@ -79,6 +79,11 @@ try {
         if (!$rejected) { throw 'Invalid checkpoint recompute setting accepted' }
     }
     if ($thinkingOn.argv -notcontains '--enable-thinking') { throw 'llama thinking-on mapping failed' }
+    $ninferThinking = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+        -ThinkingMode on -PreserveThinking:$false | ConvertFrom-Json
+    if ($ninferThinking.argv -notcontains '--thinking' -or $ninferThinking.argv -notcontains '--no-preserve-thinking') {
+        throw 'Explicit NInfer thinking and history settings must produce native switches'
+    }
     $splitKv = & $launcher @common -Backend llamacpp -Model (Join-Path $testDir 'model.gguf') -KvTypeK q8_0 -KvTypeV q4_0 | ConvertFrom-Json
     if ($splitKv.argv -contains '--kv-dtype' -or
         $splitKv.argv[[array]::IndexOf($splitKv.argv, '--cache-type-k') + 1] -ne 'q8_0' -or
@@ -86,7 +91,7 @@ try {
         throw 'Independent K/V settings lost their separate native flags'
     }
     foreach ($case in @(
-        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); ThinkingMode='on'},
+        @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); ThinkingMode='on'; ReasoningEffort='none'},
         @{Backend='ninfer'; Model=(Join-Path $testDir 'model with spaces.ninfer'); KvTypeK='q8_0'},
         @{Backend='llamacpp'; Model=(Join-Path $testDir 'model.gguf'); KvTypeK='q8_0'; KvTypeV='f16'},
         @{Backend='llamacpp'; Model=(Join-Path $testDir 'model.gguf'); KvTypeK='q8_0'; WorkerArgs=@('--cache-type-v', 'q5_0')},
@@ -256,6 +261,17 @@ try {
     $cpu = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
         -KvType rk8v4 -Vision -VisionResidency cpu -MtpDrafts 15 -AdaptiveMtp | ConvertFrom-Json
     if ($cpu.argv[[array]::IndexOf($cpu.argv, '--vision-residency') + 1] -ne 'cpu') { throw 'CPU Vision mapping failed' }
+    $overlayModel = Join-Path $testDir 'model with spaces.ninfer'
+    $overlay = & $launcher @common -Backend ninfer -Model $overlayModel -Vision -VisionResidency overlay -Concurrency 2 | ConvertFrom-Json
+    if ($overlay.argv[[array]::IndexOf($overlay.argv, '--vision-residency') + 1] -ne 'overlay' -or
+        $overlay.argv -contains '--cpu-vision-idle-seconds' -or
+        $overlay.capabilities.supported_combinations.images.residency -notcontains 'overlay') {
+        throw 'GPU Vision overlay mapping failed'
+    }
+    $overlayError = $null
+    try { $null = & $launcher @common -Backend ninfer -Model $overlayModel -VisionResidency overlay }
+    catch { $overlayError = $_.Exception.Message }
+    if ($overlayError -notmatch 'requires -Vision and a single GPU') { throw 'Overlay must require Vision' }
     foreach ($residency in 'resident', 'cpu') {
         foreach ($lanes in 1..8) {
             $imageLanes = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
@@ -420,6 +436,27 @@ try {
         if ($alignmentWarnings.Count -ne $rounded.token_settings.adjustments.Count) { throw 'adjustments must be logged once' }
         foreach ($item in $rounded.token_settings.adjustments) {
             if ($item.effective -gt $item.requested) { throw 'ordinary rounding increased a requested budget' }
+        }
+    }
+    foreach ($requestedPrefill in @(0,4095,4352)) {
+        $layerwise = & $launcher @common -Backend ninfer -Model (Join-Path $testDir 'model with spaces.ninfer') `
+            -RecallStrategy layerwise -Context 24064 -Budget 20000 -Reserve 4097 -Prefill $requestedPrefill `
+            -SinkTokens 1025 -RecentTokens 0 -WarningVariable layerwiseWarnings | ConvertFrom-Json
+        $tokens = $layerwise.token_settings
+        $effectivePrefill = switch ($requestedPrefill) { 0 { 1024 } 4095 { 4032 } 4352 { 4096 } }
+        if ($tokens.requested.Prefill -ne $requestedPrefill -or $tokens.effective.Prefill -ne $effectivePrefill -or
+            $tokens.effective.Budget -ne 19968 -or $tokens.effective.Reserve -ne 4096 -or
+            $tokens.effective.SinkTokens -ne 1088 -or $tokens.effective.RecentTokens -ne 0 -or
+            $layerwise.effective_parameters.SinkTokens -ne 1088 -or $layerwiseWarnings.Count -ne 4) {
+            throw 'NInfer Layerwise must report the normalized token settings'
+        }
+        $flags = @{'--kvmem-budget'='Budget'; '--kvmem-gen-reserve'='Reserve'; '--prefill-chunk'='Prefill';
+                   '--kvmem-sink-tokens'='SinkTokens'; '--kvmem-recent-tokens'='RecentTokens'}
+        foreach ($flag in $flags.Keys) {
+            $at = [Array]::IndexOf($layerwise.argv,$flag)
+            if ($at -lt 0 -or $layerwise.argv[$at+1] -ne [string]$tokens.effective.($flags[$flag])) {
+                throw "NInfer Layerwise argv disagrees with the launch plan for $flag"
+            }
         }
     }
     # Values that look like token options must remain opaque to the launcher.
