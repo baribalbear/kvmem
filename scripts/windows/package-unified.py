@@ -15,11 +15,13 @@ import zipfile
 CUDA_DLLS = ('cublas64_13.dll', 'cublasLt64_13.dll')
 METADATA = {'BUILD-INFO.json', 'console-build.json', 'SHA256SUMS',
             'README.md', 'RELEASE-NOTES.md', 'START-HERE.txt', 'VERSION'}
+UPDATE_CHECK = 'scripts/launcher/update_check.py'
 OVERLAYS = ('scripts/local-console.py', 'scripts/windows/native-process.ps1',
             'scripts/windows/start-ui.ps1', 'START-HERE-CN.bat', 'START-HERE-EN.bat',
-            'scripts/console_chat.py', 'scripts/console_radiance.py', 'scripts/launcher/config.py', 'scripts/launcher/plan.py',
-            'scripts/launcher/radiance.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json',
-            'scripts/windows/start-backend.ps1', 'scripts/windows/start-ninfer.ps1',
+            'scripts/console_chat.py', 'scripts/console_memory.py', 'scripts/console_radiance.py',
+            'scripts/launcher/config.py', 'scripts/launcher/keep_bands.py', 'scripts/launcher/plan.py',
+            'scripts/launcher/radiance.py', 'scripts/launcher/worker.py', 'scripts/launcher-capabilities.json', UPDATE_CHECK,
+            'scripts/windows/start-backend.ps1', 'scripts/windows/start-ninfer.ps1', 'scripts/windows/token-settings.ps1',
             'ui/monitor/launcher.js',
             'ui/monitor/monitor.js', 'ui/monitor/i18n.js')
 
@@ -154,7 +156,7 @@ def prepare(args):
             launcher_overlays={name: sha(out / name) for name in OVERLAYS},
             validation='provenance/validation.json; component evidence is historical, not a full rerun')
         write_json(out / 'BUILD-INFO.json', info)
-        controllers = set(poly.console['controller_files']) | {'scripts/windows/start-ninfer.ps1'}
+        controllers = set(poly.console['controller_files']) | {'scripts/windows/start-ninfer.ps1', UPDATE_CHECK}
         console = dict(schema_version=1, version=args.version, supported_backends=['ninfer', 'polystrata'],
             components={k: v['version'] for k, v in components.items()},
             launch_contract_version=poly.console['launch_contract_version'],
@@ -169,7 +171,7 @@ def prepare(args):
 
 1. 将完整 ZIP 解压到新目录。安装兼容 CUDA 13.2 的 NVIDIA 驱动和 Microsoft Visual C++ x64 运行库。
 2. 双击 START-HERE-CN.bat，确认控制台 IP 和端口（回车保留默认；0.0.0.0 允许局域网访问），然后选择后端、本地模型和显卡，检查配置后启动。
-3. NInfer 使用转换后的 .ninfer 模型；PolyStrata 使用 qwen35moe GGUF 模型，首次启动在本机导出 tokenizer。
+3. NInfer 使用转换后的 .ninfer 模型；PolyStrata 使用 Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 等 GGUF 模型，首次启动在本机导出 tokenizer。
 4. 同一个控制台切换后端前，先停止当前模型服务，再选择另一后端并启动。
 
 组件：NInfer {ninfer.version}；PolyStrata {poly.version}。两个引擎程序保持原发布包字节不变。
@@ -185,7 +187,7 @@ Python、聊天界面及 CUDA 运行库离线随包提供；不含模型，无�
 
 Extract into a new directory and run START-HERE-EN.bat. Confirm the console IP and
 port (Enter keeps defaults; 0.0.0.0 allows LAN access). Select NInfer for supported
-dense .ninfer models, or PolyStrata for qwen35moe GGUF models. Supply models separately.
+dense .ninfer models, or PolyStrata for Qwen4 / Qwen3.5 MoE / Gemma 4 / Inkling 2 GGUF models. Supply models separately.
 Stop the current model service before changing backend. One console manages one
 active backend at a time; switching unloads the model and its process-local KV cache.
 The complete portable Python runtime, Chat and shared CUDA libraries are bundled.

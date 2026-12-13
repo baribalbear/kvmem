@@ -12,6 +12,7 @@ import tempfile
 import uuid
 
 from .config import without_secrets
+from .keep_bands import apply_worker_keep_compat
 from .plan import build_plan
 from .worker import probe_worker, require_launch_features
 from .systemd import profile_id as validate_id, render_unit, unit_name
@@ -48,8 +49,13 @@ def render_script(plan, lock_path, secret_ref=None):
     if plan['target_platform'] != 'linux':
         raise ValueError('Shell exports require a Linux launch plan')
     args = list(plan['argv'])
+    native = plan.get('native_worker')
     secret_index = args.index('--api-key') + 1 if '--api-key' in args else None
-    if secret_index is not None and not secret_ref:
+    secret_env = [name for name in plan.get('secret_env') or [] if name]
+    for name in secret_env:
+        if not re.fullmatch(r'[A-Z][A-Z0-9_]*', name):
+            raise ValueError('Invalid secret environment name')
+    if (secret_index is not None or secret_env) and not secret_ref:
         raise ValueError('An API key needs a runtime credential reference')
     lines = ['#!/bin/bash', '# Generated KVMem launch script. Regenerate to apply UI changes.',
              'set -euo pipefail', 'umask 077',
@@ -59,10 +65,15 @@ def render_script(plan, lock_path, secret_ref=None):
     for name, value in plan['environment'].items():
         if not re.fullmatch(r'[A-Z][A-Z0-9_]*', name):
             raise ValueError('Invalid launch environment name')
+        if name in secret_env:
+            continue
         lines.append('export ' + name + '=' + shlex.quote(value))
-    worker = shlex.quote(args[0])
-    lines += [f'[[ -f {worker} && -x {worker} ]] || fail "Worker is missing or not executable."',
-              '[[ -x /usr/bin/flock ]] || fail "Install util-linux (flock) before running this script."']
+    worker = shlex.quote(native or args[0])
+    lines += [f'[[ -f {worker} && -x {worker} ]] || fail "Worker is missing or not executable."']
+    if native and args[0] != native:
+        interpreter = shlex.quote(args[0])
+        lines.append(f'[[ -f {interpreter} && -x {interpreter} ]] || fail "Launcher interpreter is missing or not executable."')
+    lines += ['[[ -x /usr/bin/flock ]] || fail "Install util-linux (flock) before running this script."']
     digest = plan.get('worker', {}).get('executable_sha256')
     if digest:
         if not re.fullmatch('[a-f0-9]{64}', digest):
@@ -74,7 +85,11 @@ def render_script(plan, lock_path, secret_ref=None):
         if value:
             lines.append('[[ -f ' + shlex.quote(value) + ' && -r ' + shlex.quote(value)
                          + ' ]] || fail ' + shlex.quote(key + ' is missing or unreadable.'))
-    if secret_index is not None:
+    dmtp_dir = plan['effective_parameters'].get('DmtpDir')
+    if dmtp_dir and dmtp_dir.lower() != 'auto':
+        lines.append('[[ -d ' + shlex.quote(dmtp_dir) + ' && -r ' + shlex.quote(dmtp_dir)
+                     + ' ]] || fail ' + shlex.quote('DmtpDir is missing or unreadable.'))
+    if secret_index is not None or secret_env:
         if secret_ref['kind'] == 'file':
             path = shlex.quote(secret_ref['path'])
             lines += [f'[[ -f {path} && -r {path} ]] || fail "API key file is missing or unreadable."',
@@ -85,6 +100,8 @@ def render_script(plan, lock_path, secret_ref=None):
             raise ValueError('Unsupported credential reference')
         lines += ['[[ -n "$kvmem_api_key" ]] || fail "Provide the API key before starting this service."',
                   '[[ ${#kvmem_api_key} -le 512 && "$kvmem_api_key" =~ ^[A-Za-z0-9._~+/-]+=*$ ]] || fail "API key must be one ASCII token."']
+        for name in secret_env:
+            lines.append('export ' + name + '="${kvmem_api_key}"')
     lines.append('kvmem_command=(')
     for index, arg in enumerate(args):
         lines.append('  ' + ('"${kvmem_api_key}"' if index == secret_index else shlex.quote(arg)))
@@ -121,6 +138,7 @@ def export_profile(data, backend_root, profiles_root, profile_id, *,
     if _validated_plan is None:
         plan['worker'] = probe_worker(plan['argv'][0], plan['backend'], plan['environment'])
         require_launch_features(plan['worker'], plan['effective_parameters'])
+        apply_worker_keep_compat(plan, plan['worker'])
     revision = uuid.uuid4().hex
     target = revisions / revision
     secret_ref = None

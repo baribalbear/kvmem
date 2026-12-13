@@ -61,9 +61,23 @@ def worker_digest(path):
 def probe_worker(worker, backend, environment=None):
     path = Path(worker).resolve()
     identity = _identity(path)
+    env = {**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
+           'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'}
+    if backend == 'polystrata':
+        rocm_bins = []
+        for candidate in (
+            path.parent / 'rocm' / 'bin',
+            *(Path(env[key]) / 'bin' for key in ('ROCM_PATH', 'HIP_PATH') if env.get(key)),
+        ):
+            if candidate.is_dir():
+                text = str(candidate)
+                if text not in rocm_bins:
+                    rocm_bins.append(text)
+        if rocm_bins:
+            current_path = env.get('PATH', '')
+            env['PATH'] = os.pathsep.join(rocm_bins) + (os.pathsep + current_path if current_path else '')
     probe = dict(capture_output=True, encoding='utf-8', errors='replace', timeout=10, cwd=path.parent,
-                 env={**os.environ, **(environment or {}), 'CUDA_VISIBLE_DEVICES': '-1',
-                      'HIP_VISIBLE_DEVICES': '-1', 'ROCR_VISIBLE_DEVICES': '-1'},
+                 env=env,
                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
         run = subprocess.run([str(path), '--kvmem-capabilities'], **probe)
@@ -101,6 +115,21 @@ def supports_inkling_fp8(capabilities):
     return isinstance(formats, list) and 'fp8' in formats
 
 
+def supports_inkling_q8(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('inkling2_loop') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'q8_0' in formats
+
+
+def supports_qwen4(capabilities):
+    arches = capabilities.get('model_architectures')
+    return isinstance(arches, list) and 'qwen4exp' in arches
+
+
+def supports_qwen4_dmtp(capabilities):
+    return capabilities.get('qwen4_dmtp') is True
+
+
 def supports_vision_overlay(capabilities):
     # The KVMem Vision overlay patch advertises this mode in the layerwise
     # profile and enables it on the legacy path as well.
@@ -130,6 +159,19 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
+    if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'
+            and parameters.get('ModelArchitecture') in ('inkling2_loop', 'inkling2')
+            and not supports_inkling_q8(capabilities)):
+        raise ValueError('This worker does not support Inkling Q8_0 KV with KVMem')
+    if (parameters.get('Backend') == 'polystrata' and parameters.get('ModelArchitecture') == 'qwen4exp'
+            and not supports_qwen4(capabilities)):
+        raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 (qwen4exp)，请更新后端程序。 / '
+                         'This PolyStrata worker does not support Qwen4 (qwen4exp); update the worker.')
+    if (parameters.get('Backend') == 'polystrata'
+            and (parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'))
+            and not supports_qwen4_dmtp(capabilities)):
+        raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 DMTP，请升级到 poly.13+ 后端程序。 / '
+                         'This PolyStrata worker does not support Qwen4 DMTP; update to poly.13+.')
     require_recall_features(capabilities, parameters)
     if (parameters.get('Backend') == 'ninfer' and parameters.get('RecallStrategy', 'legacy') == 'legacy'
             and any(parameters.get(key, 0) == 0 for key in ('QueryMaxTokens', 'QueryReplayMaxTokens'))):

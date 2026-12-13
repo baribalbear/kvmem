@@ -37,6 +37,7 @@ from model_health import request_parameters, unchecked
 
 ROOT = Path(__file__).resolve().parents[1]
 AUTO_BUDGET_SUPPORTED = os.name == 'nt'
+AUTO_UPDATE_POLL_INTERVAL_SECONDS = 3600.0
 # Product assets must not inherit OS MIME overrides (notably Windows .js=text/plain).
 # Route allowlists still decide which files may be served.
 CONTENT_TYPES = {
@@ -60,9 +61,11 @@ def media_type(name):
 from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES, NATIVE_CHOICES, NATIVE_OUTPUT_FILES,
     without_secrets, normalize)
+from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
-from launcher.worker import require_launch_features, strategy_profile, supports_inkling_fp8, supports_vision_overlay
+from launcher.worker import (require_launch_features, strategy_profile,
+    supports_inkling_fp8, supports_inkling_q8, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -160,6 +163,15 @@ class Controller:
         self.state_dir = Path(state_dir).resolve()
         prepare_state_directory(self.state_dir)
         self.prefer_bundled_worker = bool(prefer_bundled_worker)
+        from launcher.update_check import UpdateChecker
+        self._update_checker_cls = UpdateChecker
+        self._update_check_lock = threading.Lock()
+        self._update_pref_lock = threading.RLock()
+        self._update_scheduler_lock = threading.Lock()
+        self._update_checking = False
+        self._update_stop_event = threading.Event()
+        self._update_thread = None
+        self._update_check_interval = AUTO_UPDATE_POLL_INTERVAL_SECONDS
         if os.name == 'nt':
             source = (self.backend_root / 'scripts/windows/start-backend.ps1').read_text(encoding='utf-8-sig')
             match = re.search(r"\[ValidateSet\(([^\n]+)\)\]\[string\]\$Backend", source)
@@ -172,7 +184,7 @@ class Controller:
             self.launcher_query_contract = all(name in source for name in ('QueryScorer', 'GraphAlpha', 'QueryMaxTokens', 'QueryReplayMaxTokens'))
         else:
             manifest = launcher_capabilities(self.backend_root)
-            self.backends = [name for name in manifest['backends'] if name in ('ninfer', 'llamacpp', 'radiance')]
+            self.backends = [name for name in manifest['backends'] if name in ('ninfer', 'llamacpp', 'radiance', 'polystrata')]
             self.launcher_query_contract = True
         build_info=self.backend_root/'BUILD-INFO.json'
         if build_info.is_file():
@@ -249,6 +261,13 @@ class Controller:
         self.worker_cache = {key: value}
         return copy.deepcopy(value)
 
+    @staticmethod
+    def _polystrata_probe_env(parameters):
+        if parameters.get('Backend') != 'polystrata':
+            return None
+        rocm = str(parameters.get('RocmPath') or '').strip()
+        return {'ROCM_PATH': rocm, 'HIP_PATH': rocm} if rocm else None
+
     def selected_worker_capabilities(self, data):
         parameters = request_parameters(data)
         backend = parameters['Backend']
@@ -260,11 +279,21 @@ class Controller:
         requested_worker = parameters.get('Worker', '')
         parameters = self.prefer_packaged_worker(parameters)
         worker = parameters.get('Worker') or self.worker_defaults()[backend]['path']
-        value = self.worker_capabilities(worker, backend)
+        probe_env = self._polystrata_probe_env(parameters)
+        value = self.worker_capabilities(worker, backend, probe_env) if probe_env else self.worker_capabilities(worker, backend)
         identity = dict(path=value['path'], executable_sha256=value['executable_sha256'])
         if backend == 'ninfer':
             identity['vision_overlay'] = supports_vision_overlay(value)
             identity['host_embedding'] = value.get('host_embedding') is True
+        elif backend == 'polystrata':
+            worker_dir = Path(value['path']).parent
+            is_hip = (
+                bool(str(parameters.get('RocmPath') or '').strip())
+                or ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
+                if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+            )
+            identity['gpu_backend'] = 'hip' if is_hip else 'cuda'
+            identity['vision_overlay'] = not is_hip
         if 'explicit_thinking_switches' in value:
             identity['explicit_thinking_switches'] = value['explicit_thinking_switches']
         return dict(schema_version=1, backend=backend, strategy=selected,
@@ -302,7 +331,7 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
+            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
@@ -313,14 +342,14 @@ class Controller:
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
-                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind'}:
+                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
                         self.observed_scoring[key] = value
-                    elif key in {'lrfu', 'current_layer_q', 'query_replay'} and value in ('0', '1'):
+                    elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)
                     elif key in {'query_max_tokens', 'query_replay_max_tokens', 'block_tokens', 'checkpoint_target', 'activation_ram_bytes',
-                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes'}:
+                                 'activation_disk_bytes', 'staging_bytes', 'metadata_bytes', 'activation_metadata_bytes', 'sink_tokens', 'recent_tokens'}:
                         self.observed_scoring[key] = int(value)
 
     def worker_defaults(self):
@@ -359,12 +388,56 @@ class Controller:
             result[backend] = {'path': str(path), 'available': path.is_file()}
         return result
 
+    def bundled_runtime_resets(self):
+        """Return package-shipped runtime override keys to reset per backend."""
+        workers = self.worker_defaults()
+        resets = {backend: [] for backend in self.backends}
+        exe = '.exe' if os.name == 'nt' else ''
+        if 'polystrata' in resets:
+            items = resets['polystrata']
+            poly_root = self.backend_root / 'backends/polystrata'
+            if (poly_root / 'serve/server.py').is_file() or (poly_root / 'terminal/serve/server.py').is_file():
+                items.append('PolystrataSource')
+            bundled_py = self.backend_root / ('runtime/python/python.exe' if os.name == 'nt' else 'runtime/python/bin/python3')
+            if bundled_py.is_file():
+                items.append('Python')
+            worker = workers.get('polystrata')
+            if worker and worker['available']:
+                worker_dir = Path(worker['path']).parent
+                if (worker_dir / f'strata-vision{exe}').is_file() or (worker_dir / f'strata-vision-hip{exe}').is_file():
+                    items.append('VisionWorker')
+                bundled_rocm = (
+                    ((worker_dir / 'rocm/bin/amdhip64_7.dll').is_file() or (worker_dir / 'amdhip64_7.dll').is_file())
+                    if os.name == 'nt' else (worker_dir / 'rocm/lib/libamdhip64.so').is_file()
+                )
+                bundled_cuda = os.name == 'nt' and not bundled_rocm and any(worker_dir.glob('cublas64_*.dll'))
+                if bundled_rocm or bundled_cuda:
+                    items.append('RocmPath')
+        if 'radiance' in resets:
+            items = resets['radiance']
+            worker = workers.get('radiance')
+            if worker and worker['available']:
+                worker_dir = Path(worker['path']).parent
+                home = worker_dir / 'radiance_home'
+                if (home / 'kernels.rkb').is_file() and (home / 'architectures').is_dir() and (home / 'kernels').is_dir():
+                    items.append('RadianceHome')
+                bundled_rocm = (
+                    ((worker_dir / 'amdhip64_7.dll').is_file() or (worker_dir / 'rocm/bin/amdhip64_7.dll').is_file())
+                    if os.name == 'nt' else ((worker_dir / 'libamdhip64.so').is_file() or (worker_dir / 'rocm/lib/libamdhip64.so').is_file())
+                )
+                if bundled_rocm:
+                    items.append('RocmPath')
+        return resets
+
     def prefer_packaged_worker(self, parameters):
         parameters = copy.deepcopy(parameters)
         if self.prefer_bundled_worker:
-            worker = self.worker_defaults().get(parameters.get('Backend'))
+            backend = parameters.get('Backend')
+            worker = self.worker_defaults().get(backend)
             if worker and worker['available']:
                 parameters['Worker'] = worker['path']
+            for key in self.bundled_runtime_resets().get(backend, ()):
+                parameters.pop(key, None)
         return parameters
 
     def draft(self):
@@ -415,11 +488,13 @@ class Controller:
                 params['ApiKey'] = api_key
             result = build_plan({'schema_version': 1, 'parameters': params}, self.backend_root,
                                 reveal_secrets=reveal_secrets)
-            result['worker'] = self.worker_capabilities(result['argv'][0], params['Backend'], result['environment'])
+            result['worker'] = self.worker_capabilities(result.get('native_worker') or result['argv'][0], params['Backend'], result['environment'])
             if params['Backend']=='radiance' and params.get('Vision') and not result['worker'].get('multimodal'):
                 raise ValueError('该 Radiance worker 未编入图片解码支持，请使用带 FFmpeg 的视觉构建。 This Radiance worker has no image decoder; use a vision build with FFmpeg.')
             require_launch_features(result['worker'], result['effective_parameters'])
-            result['resolved_scoring'] = self.scoring_from_argv(result['argv'])
+            apply_worker_keep_compat(result, result['worker'])
+            if not result.get('resolved_scoring'):
+                result['resolved_scoring'] = self.scoring_from_argv(result.get('native_argv') or result['argv'])
             with socket.socket() as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
@@ -465,8 +540,11 @@ class Controller:
             warnings = (run.stdout[:start].strip(), result.get('warnings', ''))
             result['warnings'] = self.redact('\n'.join(filter(None, warnings)))
             native_argv = result.get('native_argv', argv)
-            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'])
+            probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
+            result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
             require_launch_features(result['worker'], result.get('effective_parameters', params))
+            apply_worker_keep_compat(result, result['worker'])
+            native_argv = result.get('native_argv', result['argv'])
             result['resolved_scoring'] = self.scoring_from_argv(native_argv)
             if params['Backend'] == 'polystrata':
                 block = params.get('BlockTokens', 32)
@@ -538,6 +616,185 @@ class Controller:
             raise ValueError('无法打开系统选择窗口，请直接粘贴完整路径。') from None
         finally:
             self.picker_lock.release()
+
+    @staticmethod
+    def _fs_roots():
+        if os.name == 'nt':
+            roots = []
+            try:
+                mask = ctypes.windll.kernel32.GetLogicalDrives()
+                get_type = ctypes.windll.kernel32.GetDriveTypeW
+                for index in range(26):
+                    if not (mask & (1 << index)):
+                        continue
+                    drive = f'{chr(65 + index)}:\\'
+                    # Skip CD/DVD drives (5) and unknown/no-root drives (0, 1) so empty trays never block UI.
+                    if get_type(drive) in (2, 3, 4, 6):
+                        roots.append({'path': drive, 'label': drive})
+            except OSError:
+                roots = []
+            if roots:
+                return roots
+            anchor = Path(os.path.abspath(os.sep)).anchor or 'C:\\'
+            return [{'path': anchor, 'label': anchor}]
+        return [{'path': '/', 'label': '/'}]
+
+    def browse_fs(self, data):
+        if not isinstance(data, dict) or set(data) - {'backend', 'mode', 'path', 'current_path', 'show_all'}:
+            raise ValueError('Invalid file browser request')
+        backend = data.get('backend')
+        if backend not in self.backends:
+            raise ValueError('Unknown backend')
+        mode = data.get('mode', 'model')
+        if mode not in ('model', 'draft', 'mmproj', 'template', 'folder'):
+            raise ValueError('Invalid file browser mode')
+        show_all = data.get('show_all', False)
+        if not isinstance(show_all, bool):
+            raise ValueError('Invalid show_all flag')
+        raw_path = data.get('path', '')
+        raw_current = data.get('current_path', '')
+        for value in (raw_path, raw_current):
+            if not isinstance(value, str) or '\x00' in value or len(value) > 8192:
+                raise ValueError('Invalid path value')
+
+        def parse_abs_dir(text, strict):
+            cleaned = text.strip()
+            if len(cleaned) > 1 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+                cleaned = cleaned[1:-1]
+            if not cleaned:
+                return None
+            if cleaned.startswith('\\\\'):
+                raise ValueError('暂不支持浏览网络 UNC 路径，请使用本地路径或映射盘符。')
+            candidate = Path(cleaned).expanduser()
+            if not candidate.is_absolute():
+                if strict:
+                    raise ValueError('请输入完整的绝对路径，例如 D:\\Models。')
+                return None
+            if strict:
+                if not candidate.exists():
+                    raise ValueError('路径不存在或无法访问：' + str(candidate))
+                resolved = candidate.resolve()
+                if resolved.is_file():
+                    resolved = resolved.parent
+                if not resolved.is_dir():
+                    raise ValueError('目录不存在或无法访问：' + str(resolved))
+                return resolved
+            probe = candidate
+            while not probe.is_dir() and probe.parent != probe:
+                probe = probe.parent
+            if probe.is_dir() and not str(probe).startswith('\\\\'):
+                try:
+                    return probe.resolve()
+                except OSError:
+                    return None
+            return None
+
+        target = parse_abs_dir(raw_path, strict=True) if raw_path.strip() else None
+        if target is None:
+            candidates = []
+            cur_dir = parse_abs_dir(raw_current, strict=False) if raw_current.strip() else None
+            if cur_dir is not None:
+                candidates.append(cur_dir)
+            try:
+                candidates.extend(self._model_directory_paths())
+            except ValueError:
+                pass
+            candidates.extend([self.backend_root / 'models', self.backend_root, Path.home()])
+            roots = self._fs_roots()
+            if roots:
+                candidates.append(Path(roots[0]['path']))
+            for item in candidates:
+                try:
+                    if item and item.is_dir():
+                        target = item.resolve()
+                        break
+                except OSError:
+                    continue
+        if target is None or not target.is_dir():
+            raise ValueError('无法定位可浏览的本地目录。')
+
+        if mode == 'folder':
+            extensions = ()
+        elif mode == 'template':
+            extensions = ('.jinja', '.j2', '.txt')
+        elif mode in ('draft', 'mmproj'):
+            extensions = ('.gguf',)
+        elif backend == 'radiance':
+            extensions = ('.rad',)
+        elif backend == 'ninfer':
+            extensions = ('.ninfer',)
+        else:
+            extensions = ('.gguf',)
+
+        dirs = []
+        files = []
+        truncated = False
+        scanned = 0
+        max_entries = 1500
+        try:
+            with os.scandir(target) as it:
+                for entry in it:
+                    scanned += 1
+                    if scanned > max_entries:
+                        truncated = True
+                        break
+                    try:
+                        if entry.is_dir():
+                            dirs.append({'name': entry.name, 'path': entry.path, 'kind': 'dir'})
+                        elif mode != 'folder' and entry.is_file():
+                            ext = os.path.splitext(entry.name)[1].lower()
+                            matches = ext in extensions
+                            if matches or show_all:
+                                size = entry.stat().st_size
+                                files.append({'name': entry.name, 'path': entry.path, 'kind': 'file',
+                                              'bytes': size, 'matches': matches})
+                    except OSError:
+                        continue
+        except PermissionError:
+            raise ValueError('没有权限读取该目录：' + str(target)) from None
+        except OSError:
+            raise ValueError('无法读取该目录内容：' + str(target)) from None
+
+        dirs.sort(key=lambda item: item['name'].casefold())
+        files.sort(key=lambda item: (not item['matches'], item['name'].casefold()))
+        entries = dirs + files
+
+        shortcuts = []
+        seen = set()
+        shortcut_sources = []
+        try:
+            shortcut_sources.extend((p, 'remembered') for p in self._model_directory_paths())
+        except ValueError:
+            pass
+        shortcut_sources.extend([
+            (self.backend_root / 'models', 'models'),
+            (Path.home(), 'home'),
+        ])
+        for item_path, kind in shortcut_sources:
+            try:
+                if item_path.is_dir():
+                    resolved = item_path.resolve()
+                    key = os.path.normcase(str(resolved))
+                    if key not in seen:
+                        seen.add(key)
+                        shortcuts.append({'path': str(resolved), 'label': resolved.name or str(resolved), 'kind': kind})
+            except OSError:
+                continue
+            if len(shortcuts) >= 8:
+                break
+
+        at_anchor = target == Path(target.anchor)
+        return {
+            'path': str(target),
+            'parent': None if at_anchor else str(target.parent),
+            'can_select_folder': not at_anchor,
+            'roots': self._fs_roots(),
+            'shortcuts': shortcuts,
+            'extensions': list(extensions),
+            'show_all': show_all,
+            'truncated': truncated,
+            'entries': entries,
+        }
 
     @staticmethod
     def model_directory(value, must_exist=True):
@@ -859,7 +1116,7 @@ class Controller:
                 state = manager.status(profile, scope)
                 _, _, plan, config = self.revision_config(profile, state['revision'])
                 if action != 'select':
-                    native = self.worker_capabilities(plan['argv'][0], plan['backend'], plan['environment'])
+                    native = self.worker_capabilities(plan.get('native_worker') or plan['argv'][0], plan['backend'], plan['environment'])
                     require_launch_features(native, plan.get('effective_parameters', config['parameters']))
                     if native.get('executable_sha256') != plan.get('worker', {}).get('executable_sha256'):
                         raise ValueError('Worker changed; generate and register a new version')
@@ -896,6 +1153,7 @@ class Controller:
         self.instance = secrets.token_hex(12)
 
     def close(self):
+        self.stop_auto_update_check()
         # Persistent services belong to systemd and survive closing the UI.
         with self.lock:
             self.chat.cancel_all()
@@ -942,16 +1200,16 @@ class Controller:
         # Budget is the output of this operation, not an input constraint. Use a
         # legal seed so an oversized or zero current value cannot block planning.
         reserve = p.get('Reserve', DEFAULTS['Reserve']) // 64 * 64
+        min_budget = minimum_budget_for_keep_bands(
+            64, p.get('SinkTokens'), p.get('RecentTokens'), max(128, 256 - reserve))
         if layerwise:
             # The seed passes launch validation. Native keep bands set the lower bound,
             # and the worker sizes any temporary graph probe from a fitting quote.
             p['Budget'] = (p.get('Context', DEFAULTS['Context']) - reserve) // 64 * 64
-            if p['Budget'] < max(64, 256-reserve):
+            if p['Budget'] < min_budget:
                 raise ValueError('Context 无法容纳 Gen 与最低 Budget / Context cannot fit Gen and minimum Budget')
         else:
-            p['Budget'] = max(128, (max(1,p.get('SinkTokens',DEFAULTS['SinkTokens'])//64)
-                                  + p.get('RecentTokens',DEFAULTS['RecentTokens'])//64)*64,
-                              max(0,256-p.get('Reserve',DEFAULTS['Reserve'])+63)//64*64)
+            p['Budget'] = min_budget
         with self.lock:
             if self.budget_busy or (self.process and self.process.poll() is None):
                 raise ValueError('请等待测算完成或停止运行中的服务 / Wait for planning or stop the running service')
@@ -1030,46 +1288,144 @@ class Controller:
             if not isinstance(report, dict) or report.get('schema_version') != 1 or type(report.get('can_start')) is not bool:
                 return unchecked('Unsupported inspector response')
             model = report.get('model', {})
-            if model.get('architecture') == 'inkling2_loop' and 'fp8' in model.get('kv_types', []):
+            arch = model.get('architecture')
+            if parameters.get('Backend') == 'polystrata' and arch and parameters.get('Worker'):
                 try:
-                    worker = self.worker_capabilities(parameters['Worker'], 'polystrata')
+                    probe_env = self._polystrata_probe_env(parameters)
+                    worker = (self.worker_capabilities(parameters['Worker'], 'polystrata', probe_env)
+                              if probe_env else self.worker_capabilities(parameters['Worker'], 'polystrata'))
+                    probed = isinstance(worker, dict) and bool(worker)
                 except (OSError, ValueError):
                     worker = {}
-                multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
-                drafting = bool(parameters.get('DraftModel') or
-                                parameters.get('SpeculativeMode', 'none') != 'none' or
-                                parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
-                if multi_session and worker.get('inkling2_multi_session') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序不支持 Inkling 多会话，请更新后端程序',
-                        'en': 'This worker does not support Inkling multi-session. Update the worker.',
-                    })
-                if worker.get('inkling2_dspark') is not True:
-                    report['features']['mtp'] = 'unsupported'
-                    if drafting:
+                    probed = False
+                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+                    multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
+                    drafting = bool(parameters.get('DraftModel') or
+                                    parameters.get('SpeculativeMode', 'none') != 'none' or
+                                    parameters.get('DraftTokens') or parameters.get('MtpDrafts'))
+                    if worker.get('inkling2_vision') is not True:
+                        report['features']['vision'] = 'unsupported'
+                        if isinstance(model, dict):
+                            model['vision_auto_ready'] = False
+                        if parameters.get('Vision'):
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_vision_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling 视觉，请更新后端程序',
+                                'en': 'This worker does not support KVMem Inkling vision. Update the worker.',
+                                'fix': 'disable_vision',
+                            })
+                    if multi_session and worker.get('inkling2_multi_session') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 KVMem Inkling dSpark',
-                            'en': 'This worker does not support KVMem Inkling dSpark',
+                            'code': 'inkling_multi_session_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序不支持 Inkling 多会话，可切换为单会话或更新后端程序',
+                            'en': 'This worker does not support Inkling multi-session. Switch to single session or update the worker.',
+                            'fix': 'single_session',
                         })
-                elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
-                    report.update(status='blocked', can_start=False)
-                    report['checks'].append({
-                        'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
-                        'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
-                        'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
-                    })
-                if not supports_inkling_fp8(worker):
-                    model['kv_types'].remove('fp8')
-                    if parameters.get('KvType') == 'fp8':
+                    if worker.get('inkling2_dspark') is not True:
+                        report['features']['mtp'] = 'unsupported'
+                        if drafting:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_dspark_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 KVMem Inkling dSpark',
+                                'en': 'This worker does not support KVMem Inkling dSpark',
+                                'fix': 'disable_speculative',
+                            })
+                    elif drafting and multi_session and worker.get('inkling2_dspark_batch') is not True:
                         report.update(status='blocked', can_start=False)
                         report['checks'].append({
-                            'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
-                            'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            'code': 'inkling_dspark_batch_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端程序的 Inkling dSpark 只支持一个活跃请求和一个保留会话，请更新后端程序',
+                            'en': 'This worker only supports Inkling dSpark with one active request and one retained conversation. Update the worker.',
+                            'fix': 'disable_speculative',
                         })
+                    if 'fp8' in model.get('kv_types', []) and not supports_inkling_fp8(worker):
+                        model['kv_types'].remove('fp8')
+                        if parameters.get('KvType') == 'fp8':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            })
+                    if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
+                        model['kv_types'].remove('q8_0')
+                        if parameters.get('KvType') == 'q8_0':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_q8_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling Q8_0 KV', 'en': 'Worker does not support Inkling Q8_0 KV',
+                            })
+                if probed:
+                    cap_arch = 'inkling2_loop' if arch == 'inkling2' else arch
+                    declared_arches = worker.get('model_architectures')
+                    if isinstance(declared_arches, list) and cap_arch not in declared_arches:
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'poly_worker_arch', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前 PolyStrata 后端程序不支持此模型架构',
+                            'en': 'This PolyStrata worker does not declare support for this model architecture',
+                            'detail': f'actual={arch}, supported={", ".join(map(str, declared_arches))}',
+                        })
+                    else:
+                        kv_map = worker.get('model_kv_formats')
+                        declared_kv = kv_map.get(cap_arch) if isinstance(kv_map, dict) else None
+                        if isinstance(declared_kv, list) and declared_kv:
+                            if isinstance(model.get('kv_types'), list):
+                                model['kv_types'] = [k for k in model['kv_types'] if k in declared_kv]
+                            selected_kv = parameters.get('KvType', 'f16')
+                            existing_codes = {c.get('code') for c in report['checks']}
+                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q8_worker', 'poly_kv'} & existing_codes):
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前后端程序不支持此模型所选 KV 格式',
+                                    'en': 'This worker does not support the selected KV format for this model',
+                                    'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
+                                })
+                        if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is not True:
+                            if report['features'].get('dmtp') == 'present':
+                                report['features']['dmtp'] = 'unsupported'
+                            if parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'):
+                                report.update(status='blocked', can_start=False)
+                                report['checks'].append({
+                                    'code': 'poly_dmtp_worker', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前 PolyStrata 后端程序不支持 Qwen4 DMTP，请升级到 poly.13+ 或改用 MTP',
+                                    'en': 'This PolyStrata worker does not support Qwen4 DMTP. Update to poly.13+ or switch to MTP.',
+                                    'fix': 'disable_speculative',
+                                })
+                    worker_errors = [c for c in report['checks'] if c.get('layer') == 'worker' and c.get('status') == 'error']
+                    if not worker_errors:
+                        summary = [arch]
+                        if model.get('kv_types'):
+                            summary.append('KV: ' + ', '.join(model['kv_types']))
+                        if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is True:
+                            summary.append('DMTP')
+                        if arch in ('inkling2_loop', 'inkling2'):
+                            caps_list = [name for flag, name in (
+                                ('inkling2_vision', 'vision'),
+                                ('inkling2_multi_session', 'multi-session'),
+                                ('inkling2_dspark', 'dSpark'),
+                            ) if worker.get(flag) is True]
+                            if caps_list:
+                                summary.append(', '.join(caps_list))
+                        cap_check = {
+                            'code': 'worker_capabilities', 'layer': 'worker', 'status': 'pass',
+                            'zh': 'Worker 能力声明已匹配当前模型与配置',
+                            'en': 'Worker capability contract matches the selected model and configuration',
+                            'detail': ' · '.join(summary),
+                        }
+                        compat_idx = next((i for i, c in enumerate(report['checks']) if c.get('code') == 'worker_compatibility'), None)
+                        if compat_idx is not None:
+                            report['checks'][compat_idx].update(
+                                zh='权重加载、显存占用与推理结果需启动后验证',
+                                en='Weight loading, VRAM use and inference are verified at startup',
+                                detail='Worker capability contract checked; no weights loaded, GPU allocation or inference.',
+                            )
+                            report['checks'].insert(compat_idx, cap_check)
+                        else:
+                            report['checks'].append(cap_check)
             return report
         except (OSError, subprocess.TimeoutExpired, ValueError):
             return unchecked('Inspector unavailable or timed out; retry or attempt launch')
@@ -1084,6 +1440,7 @@ class Controller:
         if type(data.get('store_api_key', False)) is not bool:
             raise ValueError('store_api_key must be boolean')
         clean = normalize(data.get('config'), self.backends, path_root=self.backend_root)
+        clean['parameters'] = self.prefer_packaged_worker(clean['parameters'])
         health = self.inspect_model(clean, for_launch=for_launch)
         if not health['can_start']:
             raise ValueError('Model inspection blocked export: ' + '; '.join(
@@ -1128,7 +1485,7 @@ class Controller:
             raise ValueError('Expected profile_id and revision')
         from launcher.process_linux import OwnedProcess
         directory, _, plan, clean = self.revision_config(data['profile_id'], data['revision'])
-        native = self.worker_capabilities(plan['argv'][0], plan['backend'], plan['environment'])
+        native = self.worker_capabilities(plan.get('native_worker') or plan['argv'][0], plan['backend'], plan['environment'])
         require_launch_features(native, plan.get('effective_parameters', clean['parameters']))
         if native.get('executable_sha256') != plan.get('worker', {}).get('executable_sha256'):
             raise ValueError('Worker changed after script generation; check the configuration and generate a new version')
@@ -1237,6 +1594,125 @@ class Controller:
             self.memory_diagnosis_instance = None
             self.instance = secrets.token_hex(12)
             return self.status()
+
+    def update_check_status(self):
+        with self._update_pref_lock:
+            return self._update_checker_cls.status(self.backend_root, checking=self._update_checking)
+
+    def _set_update_preference_with_retry(self, enabled):
+        attempts = 5 if os.name == 'nt' else 1
+        for attempt in range(attempts):
+            try:
+                return self._update_checker_cls.set_preference(self.backend_root, enabled)
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+
+    def set_update_check(self, data):
+        if not isinstance(data, dict) or not isinstance(data.get('enabled'), bool):
+            raise ValueError('enabled must be a boolean')
+        thread_to_join = None
+        with self._update_pref_lock:
+            was_enabled = self._update_checker_cls.status(self.backend_root)['enabled']
+            self._set_update_preference_with_retry(data['enabled'])
+            if data['enabled']:
+                if not was_enabled:
+                    thread_to_join = self._detach_auto_update_check()
+                self.start_auto_update_check()
+            else:
+                thread_to_join = self._detach_auto_update_check()
+            status = self.update_check_status()
+        if thread_to_join is not None and thread_to_join is not threading.current_thread() and thread_to_join.is_alive():
+            thread_to_join.join(timeout=0.2)
+        return status
+
+    def run_update_check(self, data=None):
+        del data
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=False)
+        if checker is None:
+            info = self.update_check_status()
+            if info['source'] == 'invalid_endpoint':
+                raise ValueError('KVMEM_UPDATE_CHECK_URL is invalid')
+            raise ValueError('Update checks are unavailable in this environment')
+        with self._update_check_lock:
+            self._update_checking = True
+            try:
+                checker.check(mode='manual')
+            finally:
+                self._update_checking = False
+        return self.update_check_status()
+
+    def _run_auto_update_check_once(self):
+        try:
+            with self._update_pref_lock:
+                checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
+        except Exception:
+            return False
+        if checker is None:
+            return False
+        if not self._update_check_lock.acquire(blocking=False):
+            return False
+        self._update_checking = True
+        try:
+            checker.check(mode='auto')
+            return True
+        except Exception:
+            return False
+        finally:
+            self._update_checking = False
+            self._update_check_lock.release()
+
+    def start_auto_update_check(self, interval=None):
+        wait_interval = self._update_check_interval if interval is None else interval
+        if isinstance(wait_interval, bool) or not isinstance(wait_interval, (int, float)):
+            raise ValueError('interval must be a positive number')
+        wait_interval = float(wait_interval)
+        if not (wait_interval > 0) or wait_interval == float('inf'):
+            raise ValueError('interval must be a positive finite number')
+
+        checker = self._update_checker_cls.from_environment(self.backend_root, require_auto_enabled=True)
+        if checker is None:
+            return False
+
+        from launcher.update_check import spawn_background_check
+        with self._update_scheduler_lock:
+            if self._update_thread is not None and self._update_thread.is_alive():
+                return True
+            stop_event = threading.Event()
+
+            def worker():
+                try:
+                    while not stop_event.is_set():
+                        self._run_auto_update_check_once()
+                        if stop_event.wait(wait_interval):
+                            break
+                finally:
+                    with self._update_scheduler_lock:
+                        if self._update_thread is threading.current_thread():
+                            self._update_thread = None
+
+            try:
+                thread = spawn_background_check(worker)
+            except RuntimeError:
+                return False
+            self._update_stop_event = stop_event
+            self._update_thread = thread
+            return True
+
+    def _detach_auto_update_check(self):
+        with self._update_scheduler_lock:
+            stop_event = self._update_stop_event
+            thread = self._update_thread
+            self._update_thread = None
+        stop_event.set()
+        return thread
+
+    def stop_auto_update_check(self, timeout=2.5):
+        thread = self._detach_auto_update_check()
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=timeout)
+        return thread is None or not thread.is_alive()
 
     def stop(self):
         with self.lock:
@@ -1435,6 +1911,7 @@ class Handler(BaseHTTPRequestHandler):
                                 'console_protocol': 1, 'console_root': str(ROOT.resolve()),
                                 'prefer_bundled_worker': self.control.prefer_bundled_worker,
                                 'model_library_version': 1,
+                                'file_browser_version': 1,
                                 'model_inspection_version': 1,
                                 'kv_cache_version': 1,
                                 'query_scoring_version': 2,
@@ -1452,7 +1929,11 @@ class Handler(BaseHTTPRequestHandler):
                                 'backend_root': str(self.control.backend_root), 'gpus': self.server.gpus,
                                 'draft': self.control.draft(), 'status': self.runtime_status(),
                                 'workers': self.control.worker_defaults(),
+                                'bundled_runtime_resets': self.control.bundled_runtime_resets(),
+                                'update_check': self.control.update_check_status(),
                                 'native_options': {k: sorted(v | NATIVE_SWITCHES.get(k, set()) | set(NATIVE_CHOICES.get(k, {})) | NATIVE_OUTPUT_FILES.get(k, set())) for k, v in NATIVE.items()}})
+            elif path == '/api/launcher/update-check':
+                self.reply(200, self.control.update_check_status())
             elif path == '/api/launcher/model-directories':
                 self.reply(200, self.control.model_directories())
             elif path == '/api/launcher/status':
@@ -1490,6 +1971,25 @@ class Handler(BaseHTTPRequestHandler):
                             if state.get('instance') != self.control.status(probe_health=False).get('instance'):
                                 raise ValueError('Service changed while reading runtime data')
                             body = enrich_hardware(json.loads(body), self.server.hardware.snapshot())
+                        elif path == '/props' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            props = json.loads(body)
+                            execution = props.get('execution') or {}
+                            if not isinstance(execution.get('monitor_devices'), list) or not execution.get('monitor_devices'):
+                                props['execution'] = {**execution, 'mode': 'single', 'monitor_devices': copy.deepcopy(state['monitor_devices'])}
+                            body = props
+                        elif path == '/api/monitor/snapshot' and state.get('active_config',{}).get('parameters',{}).get('Backend') == 'polystrata' and state.get('monitor_devices'):
+                            if state.get('instance') != self.control.status(probe_health=False).get('instance'):
+                                raise ValueError('Service changed while reading runtime data')
+                            snap = json.loads(body)
+                            hw = snap.get('hardware')
+                            if not isinstance(hw, dict): hw = {}
+                            if not hw.get('gpus'):
+                                console_hw = self.server.hardware.snapshot()
+                                for key in ('gpus', 'gpu_status', 'gpu_sampled_at_ms'):
+                                    if key in console_hw:
+                                        hw[key] = copy.deepcopy(console_hw[key])
+                                snap['hardware'] = hw
+                            body = snap
                         self.reply(response.status, body)
                 except urllib.error.HTTPError as error:
                     self.reply(error.code, {'error': 'Inference endpoint unavailable'})
@@ -1548,6 +2048,7 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/service': self.control.service_action,
 
                        '/api/launcher/adjust-budget': self.control.adjust_budget,
+                       '/api/launcher/browse-fs': self.control.browse_fs,
                        '/api/launcher/browse-model': self.control.browse_model,
                        '/api/launcher/browse-mmproj': lambda data: self.control.browse_model(data, projector=True),
                        '/api/launcher/browse-template': lambda data: self.control.browse_model(data, template=True),
@@ -1556,6 +2057,8 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/launcher/inspect-model': self.control.inspect_model,
                        '/api/launcher/worker-capabilities': self.control.selected_worker_capabilities,
                        '/api/launcher/model-directories': self.control.update_model_directories,
+                       '/api/launcher/update-check': self.control.set_update_check,
+                       '/api/launcher/update-check/run': self.control.run_update_check,
                        '/api/launcher/start': self.control.start, '/api/launcher/retry-memory': self.control.retry_memory,
                        '/api/launcher/stop': lambda _: self.control.stop()}
             action = actions.get(self.path)
@@ -1760,13 +2263,17 @@ def main():
               '  页面点击“停止服务”：只停止推理，控制台继续保留。\n'
               '  只关闭浏览器：服务继续运行。\n'
               '  另外单独启动的后端服务不受影响。\n', flush=True)
-    if args.open_browser:
-        threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
     try:
+        update_status = control.update_check_status()
+        if update_status['enabled']:
+            control.start_auto_update_check()
+        if args.open_browser:
+            threading.Thread(target=open_console_browser, args=(url,), daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        control.stop_auto_update_check()
         server.hardware.close()
         control.close(); server.server_close()
 

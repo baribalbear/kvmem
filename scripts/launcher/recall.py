@@ -78,10 +78,19 @@ def validate_recall(parameters):
     selected = strategy(parameters)
     if selected not in ('legacy', 'layerwise'):
         raise ValueError('RecallStrategy must be legacy or layerwise')
+    residency = parameters.get('VisionResidency')
+    if residency is not None and residency not in ('resident', 'overlay', 'cpu'):
+        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if (selected == 'layerwise' and parameters.get('Backend') == 'polystrata'
+            and parameters.get('Vision') and residency == 'overlay'):
+        raise ValueError('PolyStrata layerwise recall does not support GPU Vision overlay')
     if 'LayerwiseCheckpointTarget' in parameters:
         target = parameters['LayerwiseCheckpointTarget']
         if selected != 'layerwise' or type(target) is not int or not 1 <= target <= 2147483647:
             raise ValueError('LayerwiseCheckpointTarget requires layerwise recall and a positive integer')
+    if 'LayerwiseSampleThinking' in parameters:
+        if selected != 'layerwise' or type(parameters['LayerwiseSampleThinking']) is not bool:
+            raise ValueError('LayerwiseSampleThinking requires layerwise recall and a boolean value')
     history = parameters.get('LayerwiseMtpHistory')
     if speculative_mode(parameters) == 'guess' and (selected != 'layerwise' or parameters.get('Backend') != 'polystrata'):
         raise ValueError('Guess is the layerwise PolyStrata Gemma shared-target draft mode')
@@ -114,6 +123,9 @@ def recall_args(parameters):
             args.extend((flag, str(parameters[key])))
     if 'LayerwiseCheckpointTarget' in parameters:
         args.extend(('--kvmem-layerwise-checkpoint-target', str(parameters['LayerwiseCheckpointTarget'])))
+    if 'LayerwiseSampleThinking' in parameters:
+        args.append('--kvmem-layerwise-sample-thinking' if parameters['LayerwiseSampleThinking']
+                    else '--no-kvmem-layerwise-sample-thinking')
     if 'LayerwiseMtpHistory' in parameters:
         args.extend(('--kvmem-layerwise-mtp-history', parameters['LayerwiseMtpHistory']))
     return args
@@ -136,6 +148,9 @@ def require_recall_features(capabilities, parameters):
         maximum = retention.get('max_target') if isinstance(retention, dict) else None
         if type(maximum) is not int or not 1 <= parameters['LayerwiseCheckpointTarget'] <= maximum:
             raise ValueError('The selected worker does not support the requested checkpoint target')
+    if 'LayerwiseSampleThinking' in parameters:
+        if type(profile.get('sample_thinking_default')) is not bool:
+            raise ValueError('The selected worker does not support the layerwise thinking sampling switch')
     defaults = resource_defaults(profile)
     minimum_window, _ = token_constraints(profile)
     if minimum_window is not None:
@@ -261,5 +276,5 @@ def require_recall_features(capabilities, parameters):
         from model_health import Inspection
         from pathlib import Path
         inspected = Inspection(parameters, Path.cwd()).run()
-        if inspected.get('model', {}).get('architecture') != 'qwen35moe' or not inspected.get('can_start'):
+        if inspected.get('model', {}).get('architecture') not in ('qwen35moe', 'qwen4exp') or not inspected.get('can_start'):
             raise ValueError('PolyStrata OWN MTP requires a trusted Qwen GGUF; Gemma uses shared-target Guess')

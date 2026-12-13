@@ -11,7 +11,7 @@ SPECULATIVE_PROFILES = json.loads((ROOT / 'scripts/speculative-capabilities.json
 DEFAULTS = dict(Backend='ninfer', Model='', Worker='', Gpu='', Context=262144,
                 Budget=32768, Reserve=1024, HostMiB=16384, Prefill=128,
                 MaxTokens=1024, Port=18200, ListenHost='127.0.0.1',
-                SinkTokens=12288, RecentTokens=1024, CacheMinTokens=0)
+                CacheMinTokens=0)
 # Initial UI recipes; never merge engine-specific flags into saved configurations.
 ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
             'Budget': 47104,
@@ -21,8 +21,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
             'ReasoningEffort': 'xhigh',
             'PreserveThinking': True,
             'HostMiB': 12288,
-            'SinkTokens': 12288,
-            'RecentTokens': 1024,
             'Concurrency': 1,
             'QueryScorer': 'page-softmax',
             'ScoreAggregation': 'mean',
@@ -55,8 +53,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
               'ReasoningEffort': 'xhigh',
               'PreserveThinking': True,
               'HostMiB': 12288,
-              'SinkTokens': 12288,
-              'RecentTokens': 1024,
               'Concurrency': 1,
               'QueryScorer': 'page-softmax',
               'ScoreAggregation': 'mean',
@@ -77,15 +73,13 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
               'SpeculativeMode': 'mtp',
               'RetainedSessions': 1},
  'polystrata': {'Context': 262144,
-                'Budget': 36864,
-                'Reserve': 4096,
+                'Budget': 16384,
+                'Reserve': 2048,
                 'MaxTokens': 0,
-                'ThinkingBudget': 0,
-                'ReasoningEffort': 'xhigh',
+                'ThinkingBudget': 8192,
+                'ReasoningEffort': 'medium',
                 'PreserveThinking': True,
                 'HostMiB': 12288,
-                'SinkTokens': 12288,
-                'RecentTokens': 1024,
                 'Concurrency': 1,
                 'QueryScorer': 'page-softmax',
                 'ScoreAggregation': 'mean',
@@ -95,42 +89,45 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'QueryReplayMaxTokens': 2048,
                 'ThinkingMode': 'on',
                 'KvType': 'q8_0',
-                'Prefill': 512,
-                'DraftTokens': 2,
-                'DraftPolicy': 'adaptive',
+                'Prefill': 1024,
+                'DraftTokens': 0,
+                'DraftPolicy': 'fixed',
                 'Vision': False,
                 'VramReserveMiB': 256,
                 'Backend': 'polystrata',
-                'SpeculativeMode': 'mtp',
+                'SpeculativeMode': 'none',
                 'RetainedSessions': 2,
                 'WorkerArgs': ['--elastic-experts-headroom',
                                '--elastic-headroom-mib',
-                               '128',
+                               'auto',
                                '--elastic-physical-reserve-mib',
                                '512']}}
 # Backward-compatible fallback for partial requests; the UI sends its full recipe.
 RADIANCE_LAUNCH_DEFAULTS = dict(Backend='radiance', Context=65536, Budget=4096, Reserve=1024,
-    HostMiB=8192, SinkTokens=128, RecentTokens=512, Concurrency=1, RetainedSessions=8,
+    HostMiB=8192, Concurrency=1, RetainedSessions=8,
     QueryScorer='page-softmax', ScoreAggregation='mean', GraphAlpha=.2, Lrfu=False,
     QueryMaxTokens=512, QueryReplayMaxTokens=2048, KvType='fp8', StateCacheType='f32', Prefill=256,
     SpeculativeMode='none', DraftTokens=0, DraftPolicy='fixed', Vision=False, MaxTokens=0,
     ThinkingMode='default', ThinkingBudget=0, VramReserveMiB=1024,
     VisionTokens=1024, VisionResidency='resident', EmbeddingPlacement='vram', CpuThreads=2, VisionCacheMiB=256,
     WeightPlacement='all_vram', WeightHostMiB=0)
-ENGINE_DEFAULTS['radiance'] = {'Backend': 'radiance', 'Context': 262144, 'Budget': 36864, 'Reserve': 4096, 'HostMiB': 12288, 'SinkTokens': 12288, 'RecentTokens': 1024, 'Concurrency': 1, 'RetainedSessions': 1, 'QueryScorer': 'page-softmax', 'ScoreAggregation': 'mean', 'GraphAlpha': 0.2, 'Lrfu': False, 'QueryMaxTokens': 512, 'QueryReplayMaxTokens': 2048, 'KvType': 'fp8', 'StateCacheType': 'f32', 'Prefill': 256, 'SpeculativeMode': 'dflash2', 'DraftTokens': 7, 'DraftPolicy': 'fixed', 'Vision': True, 'MaxTokens': 0, 'ThinkingMode': 'on', 'ThinkingBudget': 0, 'VramReserveMiB': 256, 'EmbeddingPlacement': 'ram', 'CpuThreads': 8, 'VisionResidency': 'cpu', 'VisionTokens': 256, 'VisionCacheMiB': 64, 'ReasoningEffort': 'xhigh', 'PreserveThinking': True, 'NgramDrafts': 0, 'NgramMinMatch': 12}
+ENGINE_DEFAULTS['radiance'] = {'Backend': 'radiance', 'Context': 262144, 'Budget': 36864, 'Reserve': 4096, 'HostMiB': 12288, 'Concurrency': 1, 'RetainedSessions': 1, 'QueryScorer': 'page-softmax', 'ScoreAggregation': 'mean', 'GraphAlpha': 0.2, 'Lrfu': False, 'QueryMaxTokens': 512, 'QueryReplayMaxTokens': 2048, 'KvType': 'fp8', 'StateCacheType': 'f32', 'Prefill': 256, 'SpeculativeMode': 'dflash2', 'DraftTokens': 7, 'DraftPolicy': 'fixed', 'Vision': True, 'MaxTokens': 0, 'ThinkingMode': 'on', 'ThinkingBudget': 0, 'VramReserveMiB': 256, 'EmbeddingPlacement': 'ram', 'CpuThreads': 8, 'VisionResidency': 'cpu', 'VisionTokens': 256, 'VisionCacheMiB': 64, 'ReasoningEffort': 'xhigh', 'PreserveThinking': True, 'NgramDrafts': 0, 'NgramMinMatch': 12}
 
 STRINGS = {'StateCacheType', 'EmbeddingPlacement', 'WeightPlacement', 'RadianceHome', 'RocmPath', 'Tokenizer','PolystrataSource','Python','VisionWorker','Mmproj','Lora','QueryScorer','Backend', 'Model', 'Worker', 'Gpu', 'ListenHost', 'KvType', 'KvTypeK', 'KvTypeV', 'DiskPath',
            'VisionResidency',
            'DeviceProfile', 'ScoreAggregation', 'QueryScorer', 'ApiKey', 'ModelAlias', 'LogLevel',
-           'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel'}
+           'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel',
+           'DmtpDir', 'DmtpWeights'}
 INTEGERS = {'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
             'MtpDrafts', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions',
             'VisionTokens', 'ThinkingBudget', 'SinkTokens', 'RecentTokens', 'DiskMiB', 'DraftTokens',
             'QueryMaxTokens', 'QueryReplayMaxTokens', 'ReplayMaxTokens', 'CheckpointExtraRecomputeTokens', 'CacheMinTokens'}
-BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel'}
+BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel',
+            'DraftScreen', 'Leviathan'}
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
 STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory'))
 INTEGERS.add("LayerwiseCheckpointTarget")
+BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
@@ -215,8 +212,22 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('EmbeddingPlacement configures NInfer and Radiance only')
         if p['EmbeddingPlacement'] not in ('vram', 'ram'):
             raise ValueError('EmbeddingPlacement must be vram or ram')
-    if p.get('VisionResidency') == 'overlay' and p['Backend'] != 'ninfer':
-        raise ValueError('GPU Vision overlay is only supported by NInfer')
+    if 'VisionResidency' in p and p['VisionResidency'] not in ('resident', 'overlay', 'cpu'):
+        raise ValueError('VisionResidency must be resident, overlay or cpu')
+    if p.get('VisionResidency') == 'overlay':
+        if p['Backend'] not in ('ninfer', 'polystrata'):
+            raise ValueError('GPU Vision overlay is only supported by NInfer and PolyStrata')
+        if p['Backend'] == 'polystrata':
+            poly_gpu = p.get('Gpu', '')
+            if ',' in poly_gpu:
+                raise ValueError('PolyStrata GPU Vision overlay requires a single NVIDIA GPU')
+            if p.get('RocmPath') or re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', poly_gpu):
+                raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
+            poly_worker = p.get('Worker', '')
+            if poly_worker:
+                wdir = Path(poly_worker).parent
+                if (wdir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file() or (wdir / 'amdhip64_7.dll').is_file():
+                    raise ValueError('PolyStrata GPU Vision overlay is not supported on AMD HIP')
     if 'CheckpointExtraRecomputeTokens' in p and p['Backend'] != 'ninfer':
         raise ValueError('CheckpointExtraRecomputeTokens configures NInfer only')
     history = p.get('Lrfu', p.get('QueryScorer') == 'meanq-cosine')
@@ -247,12 +258,22 @@ def normalize(data, backends, *, path_root=None):
         raise ValueError('Concurrency must be 1..8')
     if p.get('ChatTemplateFile') and not Path(p['ChatTemplateFile']).is_file():
         raise ValueError('ChatTemplateFile must be an existing template file')
-    if 'SpeculativeMode' in p or 'DraftTokens' in p or 'DraftPolicy' in p or 'DraftModel' in p:
-        mode = p.get('SpeculativeMode', 'mtp' if p.get('MtpDrafts', 0) else 'none')
+    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+        raise ValueError('DMTP options configure PolyStrata only')
+    if 'DmtpWeights' in p and p['DmtpWeights'] not in {'auto', 'nvfp4', 'q8', 'bf16'}:
+        raise ValueError('DmtpWeights must be auto, nvfp4, q8 or bf16')
+    if p.get('DmtpDir'):
+        dmtp_raw = p['DmtpDir'].strip()
+        if dmtp_raw.lower() == 'auto':
+            p['DmtpDir'] = 'auto'
+        elif not Path(dmtp_raw).is_dir():
+            raise ValueError('DmtpDir must be an existing DMTP directory or "auto"')
+    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+        mode = p.get('SpeculativeMode', 'dmtp' if p.get('DmtpDir') else ('mtp' if p.get('MtpDrafts', 0) else 'none'))
         profile = SPECULATIVE_PROFILES[p['Backend']].get(mode)
         if profile is None:
             raise ValueError('Unsupported SpeculativeMode')
-        count = p.get('DraftTokens', p.get('MtpDrafts', 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend']=='radiance' else 4) if mode == 'mtp' else 0))
+        count = p.get('DraftTokens', p.get('MtpDrafts', 7 if mode == 'dmtp' else 2 if mode == 'guess' else 5 if mode == 'dflash2' else (3 if p['Backend'] in ('radiance', 'polystrata') else 4) if mode == 'mtp' else 0))
         if (p.get('RecallStrategy') == 'layerwise' and mode != 'none'
                 and 'DraftTokens' not in p and 'MtpDrafts' not in p):
             raise ValueError('Layerwise speculative decoding requires an explicit draft width')
@@ -263,12 +284,13 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('DraftTokens conflicts with MtpDrafts')
         if 'DraftPolicy' in p and 'AdaptiveMtp' in p and (policy == 'adaptive') != p['AdaptiveMtp']:
             raise ValueError('DraftPolicy conflicts with AdaptiveMtp')
-        if p['Backend'] == 'polystrata' and mode in ('mtp', 'guess'):
+        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'guess'):
             policy = 'adaptive'
             p['DraftPolicy'] = policy
             p.pop('AdaptiveMtp', None)
         if mode == 'none':
-            if count or policy == 'adaptive' or p.get('NgramDrafts') or p.get('DraftModel'):
+            if (count or policy == 'adaptive' or p.get('NgramDrafts') or p.get('DraftModel')
+                    or p.get('DmtpDir') or p.get('DraftScreen') or p.get('Leviathan')):
                 raise ValueError('Disabled speculative decoding cannot have active draft options')
         else:
             if not 1 <= count <= profile['max_draft_tokens']:
@@ -290,9 +312,9 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('DraftModel must be an existing GGUF file')
     if p['Backend']=='polystrata':
         if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8'}:
-            raise ValueError('PolyStrata KV formats: Qwen f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8')
+            raise ValueError('PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0')
         if ',' in p.get('Gpu',''): raise ValueError('PolyStrata currently supports one GPU')
-        if p.get('ReasoningEffort') not in (None,'none','low','medium','high','xhigh'): raise ValueError('PolyStrata reasoning effort must be none, low, medium or high')
+        if p.get('ReasoningEffort') not in (None,'none','minimal','low','medium','high','xhigh','max'): raise ValueError('PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max')
     gpu = p.get('Gpu', '')
     if gpu and not all(re.fullmatch(r'GPU-[0-9a-fA-F-]{8,64}', x) for x in gpu.split(',')):
         raise ValueError('Select GPUs by UUID, separated by commas')
@@ -381,10 +403,13 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')
             index += 1
             continue
+        if flag == '--elastic-headroom-mib' and args[index] == 'auto':
+            index += 1
+            continue
         if not re.fullmatch(r'\d{1,6}', args[index]):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
         if flag == '--elastic-headroom-mib' and not 0 <= int(args[index]) <= 1024:
-            raise ValueError('Elastic headroom must be 0..1024 MiB')
+            raise ValueError('Elastic headroom must be 0..1024 MiB or auto')
         if flag == '--elastic-physical-reserve-mib' and not 256 <= int(args[index]) <= 4096:
             raise ValueError('Elastic physical reserve must be 256..4096 MiB')
         index += 1

@@ -1,3 +1,4 @@
+#include "kvmem/keep_bands.hpp"
 #include "kvmem/query_policy.hpp"
 #include "llama-kvmem-driver.h"
 #include "llama-kvmem-snapshot-stats.h"
@@ -829,7 +830,13 @@ void llama_driver_validate_capacity(const LlamaEngineState & st, const kvmem_pro
         if (!groups.empty() && lo < groups.back().second) groups.back().second = hi;
         else groups.emplace_back(lo, hi);
     }
-    const uint32_t sink = std::max(1u, st.kparams.sink_tokens / block);
+    const uint32_t sink = kvmem::resolve_unified_keep_allocation(
+        block,
+        st.kparams.budget,
+        -1,
+        -1,
+        st.kparams.sink_tokens > 0 ? static_cast<int64_t>(st.kparams.sink_tokens) : -1,
+        st.kparams.recent_tokens > 0 ? static_cast<int64_t>(st.kparams.recent_tokens) : -1).sink_blocks;
     for (const auto & group : groups) {
         if (group.second - group.first + std::min(group.first, sink) > budget)
             throw std::invalid_argument("image group exceeds KV budget; reduce --image-max-tokens or increase --kvmem-budget");
@@ -957,7 +964,10 @@ template<class Source> static kvmem_conversation fork_conversation(const Source&
     result.mm_archive = source.mm_archive;
     result.mm_checkpoints.truncate(uint64_t(keep));
     result.mm_archive.truncate(uint64_t(keep));
+    result.mm_checkpoints.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
     auto cp = *selected;
+    cp.purposes = kvmem::CheckpointPurpose(
+        uint32_t(cp.purposes) & ~uint32_t(kvmem::CheckpointPurpose::QueryReplay));
     result.mm_checkpoints.remember(cp);
     result.mm_archive.remember(cp, kvmem::CoveragePurpose::Input);
     for (const auto & checkpoint : result.mm_checkpoints)
@@ -1536,6 +1546,7 @@ static bool run_prefill_multimodal(LlamaEngineState & st, kvmem::RequestControl 
                 if (rc != 0) throw std::runtime_error("multimodal query replay failed or cancelled");
             }
         }
+        st.mm_checkpoints.clear_purpose(kvmem::CheckpointPurpose::QueryReplay);
         if (continuation && same_query) st.mm_pending_query = cached_query;
         if (capture_query && capture_user && st.kparams.enabled && st.kparams.method == 1) {
             auto saved = std::make_shared<MultimodalQuery>();

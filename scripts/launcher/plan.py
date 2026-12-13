@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PureWindowsPath
 
 from .config import DEFAULTS, SPECULATIVE_PROFILES, ROOT, normalize
+from .keep_bands import apply_worker_keep_compat, resolve_keep_bands
 from .recall import LAYERWISE_RESOURCES, recall_args, strategy
 
 MANIFEST = ROOT / 'scripts/launcher-capabilities.json'
@@ -14,7 +15,7 @@ LAUNCH_DEFAULTS = dict(DEFAULTS, MtpDrafts=0, AdaptiveMtp=False, FastPrefill=Fal
     VisionResidency='resident', CpuVisionIdleSeconds=300, VisionTokens=1024,
     DeviceProfile='off', ThinkingBudget=0, ThinkingMode='default', DiskMiB=4096,
     VramReserveMiB=256, BlockTokens=32)
-RANGES = {'Context': (256, 2147483647), 'Budget': (128, 2147483647),
+RANGES = {'Context': (256, 2147483647), 'Budget': (64, 2147483647),
     'Reserve': (32, 2147483647), 'HostMiB': (1, 1048576), 'Prefill': (1, 2147483647),
     'MtpDrafts': (0, 15), 'DraftTokens': (0, 15), 'NgramDrafts': (0, 63),
     'NgramMinMatch': (4, 64), 'Concurrency': (1, 8), 'RetainedSessions': (1, 16),
@@ -41,6 +42,11 @@ def scoring_settings(argv):
         result = {'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
         if '--kvmem-layerwise-checkpoint-target' in argv:
             result['checkpoint_target'] = int(value('--kvmem-layerwise-checkpoint-target', None))
+        for arg in argv:
+            if arg == '--kvmem-layerwise-sample-thinking':
+                result['sample_thinking'] = True
+            elif arg == '--no-kvmem-layerwise-sample-thinking':
+                result['sample_thinking'] = False
         if '--kvmem-layerwise-mtp-history' in argv:
             result['mtp_history'] = value('--kvmem-layerwise-mtp-history', None)
         for _, (flag, _) in LAYERWISE_RESOURCES.items():
@@ -56,10 +62,12 @@ def scoring_settings(argv):
             'query_replay_max_tokens': int(value('--kvmem-query-replay-max-tokens', 2048))}
 
 
-def _token_adjustments(requested, effective, block):
+def _token_adjustments(requested, effective, block, sources=None):
+    sources = sources or {}
     return [dict(parameter=k, requested=v, effective=effective[k],
                  reason='prefill alignment and Reserve limit' if k == 'Prefill' else f'alignment to {block} tokens')
-            for k, v in requested.items() if effective[k] != v]
+            for k, v in requested.items()
+            if effective[k] != v and not (k in ('SinkTokens', 'RecentTokens') and sources.get(k) == 'auto')]
 
 
 def _effective_prefill(prefill, reserve, alignment):
@@ -72,67 +80,54 @@ def _effective_prefill(prefill, reserve, alignment):
 def token_settings(backend, values, block=32, supplied=None):
     """Resolve token invariants; all consumers use the resulting effective values."""
     block = 128 if backend == 'radiance' else 64 if backend == 'ninfer' else block
-    if block not in ((128,) if backend=='radiance' else (32,64)):
+    if block not in ((128,) if backend == 'radiance' else (32, 64)):
         raise ValueError('BlockTokens must be 32 or 64')
-    if strategy(values) == 'layerwise':
-        explicit = values if supplied is None else supplied
-        requested = {key: values[key] for key in ('Budget', 'Reserve', 'Prefill', 'Context')}
-        for key in ('SinkTokens', 'RecentTokens'):
-            requested[key] = explicit.get(key)
-        effective = dict(requested)
+    explicit = values if supplied is None else supplied
+    requested = {
+        'Budget': values['Budget'],
+        'Reserve': values['Reserve'],
+        'SinkTokens': explicit.get('SinkTokens'),
+        'RecentTokens': explicit.get('RecentTokens'),
+        'Prefill': values['Prefill'],
+        'Context': values['Context'],
+    }
+    effective = dict(requested)
+    is_layerwise = strategy(values) == 'layerwise'
+    min_budget = 2 * block
+    if is_layerwise:
         if backend == 'ninfer':
             for key in ('Budget', 'Reserve'):
                 effective[key] = requested[key] // block * block
-            if min(effective['Budget'], effective['Reserve']) < block:
-                raise ValueError(f'Layerwise Budget and Reserve must each allow at least {block} tokens after alignment')
-        elif requested['Budget'] <= 0 or requested['Budget'] % block or requested['Reserve'] % block or requested['Reserve'] < block:
-            raise ValueError('Layerwise Budget/Reserve require block alignment and Reserve >= one block')
-        for key in ('SinkTokens', 'RecentTokens'):
-            value = requested[key]
-            if value is None:
-                continue
-            if value < 0 or (backend != 'ninfer' and value % block):
-                raise ValueError(f'Layerwise {key} must be nonnegative and aligned to {block} tokens')
-            if backend == 'ninfer':
-                effective[key] = (value + block - 1) // block * block
-        if backend == 'ninfer':
-            kept = (effective['SinkTokens'] or 0) + (effective['RecentTokens'] or 0)
-            if kept > effective['Budget']:
-                raise ValueError(f'Layerwise SinkTokens + RecentTokens need {kept} tokens after alignment; effective Budget is {effective["Budget"]}')
-        elif all(requested[key] is not None for key in ('SinkTokens', 'RecentTokens')) and requested['SinkTokens'] + requested['RecentTokens'] > requested['Budget']:
-            raise ValueError('SinkTokens + RecentTokens must fit layerwise startup Budget')
-        if effective['Budget'] + effective['Reserve'] > effective['Context']:
-            raise ValueError('Budget + Reserve must fit Context')
+            if effective['Budget'] < min_budget or effective['Reserve'] < block:
+                raise ValueError(f'Layerwise Budget must allow at least {min_budget} tokens and Reserve at least {block} tokens after alignment')
+        elif requested['Budget'] < min_budget or requested['Budget'] % block or requested['Reserve'] < block or requested['Reserve'] % block:
+            raise ValueError(f'Layerwise Budget (>= {min_budget}) and Reserve (>= {block}) require block alignment')
+    else:
+        for key, minimum in (('Budget', min_budget), ('Reserve', block)):
+            value = requested[key] // block * block
+            if value < minimum:
+                raise ValueError(f'{key} must retain at least {minimum} tokens after alignment')
+            effective[key] = value
+    bands = resolve_keep_bands(effective['Budget'], block, requested['SinkTokens'], requested['RecentTokens'])
+    effective['SinkTokens'] = bands['sink_tokens']
+    effective['RecentTokens'] = bands['recent_tokens']
+    sources = {'SinkTokens': bands['sink_source'], 'RecentTokens': bands['recent_source']}
+    if effective['Budget'] + effective['Reserve'] > effective['Context']:
+        raise ValueError('Budget + Reserve must fit Context after alignment')
+    if is_layerwise:
         if backend == 'ninfer':
             effective['Prefill'] = _effective_prefill(requested['Prefill'] or 1024, effective['Reserve'], block)
         elif requested['Prefill'] <= 0:
             raise ValueError('Layerwise Prefill must be positive')
-        return dict(requested=requested, effective=effective, block_tokens=block,
-                    adjustments=_token_adjustments(requested, effective, block))
-    requested = {k: values[k] for k in ('Budget', 'Reserve', 'SinkTokens', 'RecentTokens', 'Prefill', 'Context')}
-    effective = dict(requested)
-    minima = {'Budget': 2*block if backend=='radiance' else block if backend == 'llamacpp' else 128, 'Reserve': block,
-              'SinkTokens': 0 if backend == 'polystrata' else block,
-              'RecentTokens': 0 if backend == 'llamacpp' else block}
-    for key, minimum in minima.items():
-        value = requested[key] // block * block
-        if (backend == 'llamacpp' and key in ('Budget', 'Reserve')) or (backend != 'polystrata' and key == 'SinkTokens'):
-            value = max(minimum, value)
-        if value < minimum:
-            raise ValueError(f'{key} must retain at least {minimum} tokens after alignment')
-        effective[key] = value
-    if backend in ('ninfer', 'polystrata', 'radiance'):
-        prefill = requested['Prefill'] or (1024 if backend == 'ninfer' else 0)
-        alignment = 128 if backend == 'ninfer' else 1
-        effective['Prefill'] = _effective_prefill(prefill, effective['Reserve'], alignment)
-    if backend=='radiance' and effective['Reserve'] <= effective['Prefill']+block:
-        raise ValueError('Radiance Reserve must exceed Prefill plus one 128-token block')
-    if effective['SinkTokens'] + effective['RecentTokens'] > effective['Budget']:
-        raise ValueError('SinkTokens + RecentTokens must fit Budget after alignment')
-    if effective['Budget'] + effective['Reserve'] > effective['Context']:
-        raise ValueError('Budget + Reserve must fit Context after alignment')
-    return dict(requested=requested, effective=effective, block_tokens=block,
-                adjustments=_token_adjustments(requested, effective, block))
+    else:
+        if backend in ('ninfer', 'polystrata', 'radiance'):
+            prefill = requested['Prefill'] or (1024 if backend == 'ninfer' else 0)
+            alignment = 128 if backend == 'ninfer' else 1
+            effective['Prefill'] = _effective_prefill(prefill, effective['Reserve'], alignment)
+        if backend == 'radiance' and effective['Reserve'] <= effective['Prefill'] + block:
+            raise ValueError('Radiance Reserve must exceed Prefill plus one 128-token block')
+    return dict(requested=requested, effective=effective, sources=sources, block_tokens=block,
+                adjustments=_token_adjustments(requested, effective, block, sources))
 
 
 def scoring_args(p):
@@ -178,10 +173,10 @@ def _speculative(p, supplied):
             and 'DraftTokens' not in supplied and 'MtpDrafts' not in supplied):
         raise ValueError('Layerwise speculative decoding requires an explicit draft width')
     if 'DraftTokens' not in supplied and mode != 'none' and not count:
-        count = 5 if mode == 'dflash2' else 4
+        count = 7 if mode == 'dmtp' else (5 if mode == 'dflash2' else 4)
     adaptive = p.get('DraftPolicy', 'adaptive' if p['AdaptiveMtp'] else 'fixed') == 'adaptive'
     if mode == 'none':
-        if count or adaptive or p['NgramDrafts'] or p.get('DraftModel'):
+        if count or adaptive or p['NgramDrafts'] or p.get('DraftModel') or p.get('DmtpDir'):
             raise ValueError('Disabled speculative decoding cannot have active draft options')
     else:
         if not 1 <= count <= spec['max_draft_tokens']:
@@ -204,7 +199,7 @@ def _speculative(p, supplied):
     p.update(SpeculativeMode=mode, MtpDrafts=count, AdaptiveMtp=adaptive)
 
 
-def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False):
+def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_capabilities=None):
     """Resolve the existing structured UI contract on either supported platform.
 
     The standalone PowerShell CLI keeps its wider native escape hatch. This API
@@ -217,24 +212,38 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False):
     data = copy.deepcopy(data)
     params = data.get('parameters') if isinstance(data, dict) else None
     if isinstance(params, dict):
-        for key in ('Worker', 'Model', 'DraftModel', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
+        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
                     'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath'):
             value = params.get(key)
             if isinstance(value, str) and value:
+                if key == 'DmtpDir' and value.strip().lower() == 'auto':
+                    params[key] = 'auto'
+                    continue
                 if platform == 'linux' and PureWindowsPath(value).drive:
                     raise ValueError(f'{key} requires a Linux path')
                 if '\x00' in value or '\n' in value or '\r' in value:
                     raise ValueError(f'{key} contains an unsupported control character')
-                params[key] = str((root / value).resolve())
+                if key == 'Python':
+                    # Keep a virtualenv symlink instead of resolving it to the base interpreter.
+                    params[key] = os.path.abspath(os.path.join(str(root), value))
+                else:
+                    params[key] = str((root / value).resolve())
     caps = capabilities(root)['backends']
     supplied = normalize(data, tuple(caps), path_root=root)['parameters']
     p = dict(LAUNCH_DEFAULTS, **supplied)
     backend = p['Backend']
     if backend == 'radiance':
         from .radiance import build_radiance_plan
-        return build_radiance_plan(supplied, root, platform, reveal_secrets, caps[backend])
+        plan = build_radiance_plan(supplied, root, platform, reveal_secrets, caps[backend])
+        if worker_capabilities is not None:
+            apply_worker_keep_compat(plan, worker_capabilities)
+        return plan
     if backend == 'polystrata':
-        raise ValueError('Portable PolyStrata plan generation is not available yet; use the Windows launcher')
+        from .polystrata import build_polystrata_plan
+        plan = build_polystrata_plan(supplied, root, platform, reveal_secrets, caps[backend])
+        if worker_capabilities is not None:
+            apply_worker_keep_compat(plan, worker_capabilities)
+        return plan
     for key, (low, high) in RANGES.items():
         if strategy(p) == 'layerwise' and key == 'Budget':
             low = 1  # The strategy-specific token check enforces native block alignment.
@@ -296,9 +305,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False):
         for flag, key in [('--host', 'ListenHost'), ('--port', 'Port'), ('--max-context', 'Context'),
             ('--max-concurrency', 'Concurrency'), ('--prefill-chunk', 'Prefill'),
             ('--kvmem-budget', 'Budget'), ('--kvmem-gen-reserve', 'Reserve'), ('--kvmem-host-mib', 'HostMiB'),
-            ('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens'),
             ('--kvmem-sessions', 'RetainedSessions'), ('--kv-dtype', 'KvType'), ('--device-profile', 'DeviceProfile')]:
             pair(flag, p[key])
+        for flag, key in [('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens')]:
+            if tokens['sources'][key] == 'explicit':
+                pair(flag, p[key])
         if p['MaxTokens']:
             pair('--default-max-tokens', p['MaxTokens'])
         pair('--devices' if len(gpu_ids) > 1 else '--device', ','.join(str(i) for i in range(len(gpu_ids))))
@@ -345,9 +356,11 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False):
             raise ValueError('Cannot mix floating-point and quantized K/V')
         for flag, value in [('-m', p['Model']), ('--host', p['ListenHost']), ('--port', p['Port']),
             ('-c', p['Context']), ('-n', p['MaxTokens'] or -1), ('--kvmem-budget', p['Budget']),
-            ('--kvmem-gen-reserve', p['Reserve']), ('-b', p['Prefill']), ('-ub', physical_prefill),
-            ('--kvmem-sink-tokens', p['SinkTokens']), ('--kvmem-recent-tokens', p['RecentTokens'])]:
+            ('--kvmem-gen-reserve', p['Reserve']), ('-b', p['Prefill']), ('-ub', physical_prefill)]:
             pair(flag, value)
+        for flag, key in [('--kvmem-sink-tokens', 'SinkTokens'), ('--kvmem-recent-tokens', 'RecentTokens')]:
+            if tokens['sources'][key] == 'explicit':
+                pair(flag, p[key])
         if {'KvTypeK', 'KvTypeV'} & supplied.keys():
             pair('--cache-type-k', k)
             pair('--cache-type-v', v)
@@ -425,10 +438,13 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False):
     safe_supplied, safe_effective = copy.deepcopy(supplied), copy.deepcopy(p)
     for safe in (safe_supplied, safe_effective):
         safe.pop('ApiKey', None)
-    return dict(schema_version=1, launch_contract_version=3, target_platform=platform,
+    plan = dict(schema_version=1, launch_contract_version=3, target_platform=platform,
                 backend=backend, argv=argv, cwd=str(root), environment=environment,
                 token_settings=tokens, requested_parameters=safe_supplied, effective_parameters=safe_effective,
                 api_key_configured=bool(p.get('ApiKey')), capabilities=copy.deepcopy(caps[backend]),
                 resolved_scoring=scoring_settings(argv),
                 warnings='\n'.join(f"KVMEM_CONFIG {x['parameter']}: {x['requested']} -> {x['effective']} ({x['reason']})"
                                    for x in tokens['adjustments']))
+    if worker_capabilities is not None:
+        apply_worker_keep_compat(plan, worker_capabilities)
+    return plan

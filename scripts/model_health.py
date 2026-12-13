@@ -17,9 +17,443 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
-FIELDS = {'Backend', 'Model', 'Worker', 'Vision', 'Mmproj', 'VisionWorker',
-          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel', 'KvType',
-          'RecallStrategy', 'Concurrency', 'RetainedSessions'}
+FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
+          'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
+          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType',
+          'RecallStrategy', 'Concurrency', 'RetainedSessions',
+          'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
+
+ACTIVE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+_EFFORT_MAP_RE = re.compile(r'\beffort_map\s*=\s*\{([^}]{1,1000})\}')
+_EFFORT_PAIR_RE = re.compile(r'''["']([a-zA-Z0-9_-]+)["']\s*:\s*([0-9]+(?:\.[0-9]+)?)''')
+_EFFORT_COND_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*(?:==|!=|(?:not\s+)?in)\s*([^\n%}]+)')
+_EFFORT_DEFAULT_RE = re.compile(r'\b[a-zA-Z0-9_]*reasoning_effort\s*\|\s*default\(\s*["\']([a-zA-Z0-9_-]+)["\']\s*\)')
+_NEXTN_EH_PROJ_RE = re.compile(r'^blk\.(\d+)\.nextn\.eh_proj\.weight$')
+
+
+def same_polystrata_mtp_family(target_arch, draft_arch):
+    a = str(target_arch or '').strip().lower()
+    b = str(draft_arch or '').strip().lower()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return {a, b} <= {'qwen35moe', 'clover_moe'}
+
+
+def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
+    """Validate an external homogeneous MTP GGUF overriding embedded MTP on PolyStrata.
+
+    Returns (True, src_layer_int, None) on success, or (False, None, (code, zh, en, detail)) on error.
+    """
+    arch = str(target_arch or '').strip().lower()
+    draft_meta = draft_info.get('metadata') or {}
+    draft_names = set(draft_info.get('names') or ())
+    draft_arch = str(draft_meta.get('general.architecture') or '').strip().lower()
+    err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
+    if not same_polystrata_mtp_family(arch, draft_arch):
+        return False, None, (
+            err_code,
+            f'外部草稿 GGUF 架构不匹配（当前为 {draft_arch or "unknown"}，需要同架构 {arch} 的 MTP GGUF）',
+            f'External draft GGUF architecture mismatch (got {draft_arch or "unknown"}, expected homogeneous {arch} MTP GGUF)',
+            f'target={arch}, draft={draft_arch or "unknown"}',
+        )
+    bc = target_meta.get(arch + '.block_count') if isinstance(target_meta, dict) else None
+    npl = target_meta.get(arch + '.nextn_predict_layers') if isinstance(target_meta, dict) else None
+    if isinstance(bc, int) and bc > 0:
+        n_layer = bc - npl if (isinstance(npl, int) and 0 <= npl < bc) else bc
+    else:
+        n_layer = None
+    src_layer = None
+    if n_layer is not None and f'blk.{n_layer}.nextn.eh_proj.weight' in draft_names:
+        src_layer = n_layer
+    elif 'blk.0.nextn.eh_proj.weight' in draft_names:
+        src_layer = 0
+    elif n_layer is None:
+        for name in sorted(draft_names):
+            m = _NEXTN_EH_PROJ_RE.match(name)
+            if m:
+                src_layer = int(m.group(1))
+                break
+    if src_layer is None:
+        expected = f'blk.{n_layer}.nextn.eh_proj.weight / blk.0.nextn.eh_proj.weight' if n_layer is not None else 'blk.<N>.nextn.eh_proj.weight'
+        return False, None, (
+            err_code,
+            '外部草稿 GGUF 不包含匹配的 MTP 预测层（缺少 nextn.eh_proj.weight）',
+            'External draft GGUF has no matching MTP block (missing nextn.eh_proj.weight)',
+            f'expected {expected}',
+        )
+    if (f'blk.{src_layer}.nextn.embed_tokens.weight' in draft_names or
+            f'blk.{src_layer}.nextn.shared_head_head.weight' in draft_names):
+        return False, None, (
+            'poly_external_mtp_private_head',
+            '外部 MTP GGUF 包含独立的 nextn embed/lm_head，PolyStrata 暂不支持',
+            'External MTP GGUF carries private nextn.embed_tokens / nextn.shared_head_head tensors unsupported by PolyStrata',
+            f'blk.{src_layer}',
+        )
+    return True, src_layer, None
+
+
+def _is_dmtp_dir_candidate(directory):
+    try:
+        path = Path(directory)
+        if not path.is_dir():
+            return False
+        cfg_path = path / 'config.json'
+        if not cfg_path.is_file():
+            return False
+        has_weights = (path / 'model.safetensors').is_file() or any(
+            p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+        )
+        if not has_weights:
+            return False
+        raw = cfg_path.read_bytes()
+        if len(raw) > MAX_RESOURCE:
+            return False
+        cfg = json.loads(raw.decode('utf-8'))
+        if not isinstance(cfg, dict):
+            return False
+        dflash_cfg = cfg.get('dflash_config') if isinstance(cfg.get('dflash_config'), dict) else {}
+        return bool(
+            dflash_cfg.get('mtp_prefix')
+            or dflash_cfg.get('mtp')
+            or cfg.get('tap_layers')
+            or 'dmtp' in str(cfg.get('model_type', '')).lower()
+            or any('dmtp' in str(a).lower() for a in (cfg.get('architectures') or ()))
+        )
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        return False
+
+
+def find_adjacent_polystrata_dmtp_dir(model_path):
+    """Locate a unique adjacent Qwen4 DMTP safetensors directory next to a GGUF model, or None."""
+    try:
+        model = Path(model_path).resolve()
+    except OSError:
+        return None
+    parent = model.parent
+    direct = [parent / 'dmtp', parent / 'Qwen4-35B-A3B-dmtp']
+    found = [p for p in direct if _is_dmtp_dir_candidate(p)]
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        return None
+    try:
+        children = [
+            p for p in sorted(parent.iterdir())
+            if p.is_dir() and 'dmtp' in p.name.lower() and _is_dmtp_dir_candidate(p)
+        ]
+    except OSError:
+        children = []
+    if len(children) == 1:
+        return children[0]
+    if len(children) > 1:
+        return None
+    grandparent = parent.parent
+    if grandparent and grandparent != parent:
+        try:
+            siblings = [
+                p for p in sorted(grandparent.iterdir())
+                if p.is_dir() and p != parent and 'dmtp' in p.name.lower()
+                and 'qwen4' in p.name.lower() and _is_dmtp_dir_candidate(p)
+            ]
+        except OSError:
+            siblings = []
+        if len(siblings) == 1:
+            return siblings[0]
+    return None
+
+
+def validate_polystrata_dmtp_dir(target_arch, target_meta, dmtp_dir, has_mtp=True):
+    """Validate a Qwen4 DMTP safetensors directory for PolyStrata KVMem.
+
+    Returns (True, config_dict, None) on success, or (False, None, (code, zh, en, detail)) on error.
+    """
+    arch = str(target_arch or '').strip().lower()
+    if arch != 'qwen4exp':
+        return False, None, (
+            'poly_dmtp_arch_unsupported',
+            f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch or "unknown"}',
+            f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch or "unknown"}',
+            f'arch={arch or "unknown"}',
+        )
+    if not has_mtp:
+        return False, None, (
+            'poly_dmtp_requires_mtp',
+            'Qwen4 DMTP 需要原生 MTP 层（模型自带 blk.40 或通过外部 --draft-model 提供 mtp-*.gguf）',
+            'Qwen4 DMTP requires native MTP (embedded blk.40 or external --draft-model mtp-*.gguf)',
+            'missing native/external Qwen4 MTP',
+        )
+    path = Path(dmtp_dir)
+    if not path.is_dir():
+        return False, None, (
+            'poly_dmtp_dir_missing',
+            'DMTP 目录不存在（可从 Piggy12/Qwen4-35B-A3B-dmtp 下载或回退到 MTP-3）',
+            'DMTP directory does not exist (download Piggy12/Qwen4-35B-A3B-dmtp or fall back to MTP-3)',
+            str(path),
+        )
+    cfg_path = path / 'config.json'
+    if not cfg_path.is_file():
+        return False, None, (
+            'poly_dmtp_config_missing',
+            'DMTP 目录缺少 config.json',
+            'DMTP directory is missing config.json',
+            str(cfg_path),
+        )
+    has_weights = (path / 'model.safetensors').is_file() or any(
+        p.is_file() and p.suffix.lower() == '.safetensors' for p in path.iterdir()
+    )
+    if not has_weights:
+        return False, None, (
+            'poly_dmtp_weights_missing',
+            'DMTP 目录缺少 model.safetensors 权重文件',
+            'DMTP directory is missing model.safetensors weights',
+            str(path),
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict):
+            raise ValueError('config.json is not a JSON object')
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        return False, None, (
+            'poly_dmtp_config_invalid',
+            'DMTP config.json 无法解析',
+            'DMTP config.json could not be parsed',
+            str(error),
+        )
+    if isinstance(target_meta, dict):
+        target_embd = target_meta.get('qwen4exp.embedding_length')
+        dmtp_embd = cfg.get('hidden_size')
+        if isinstance(target_embd, int) and isinstance(dmtp_embd, int) and target_embd != dmtp_embd:
+            return False, None, (
+                'poly_dmtp_geometry_mismatch',
+                f'DMTP hidden_size ({dmtp_embd}) 与目标模型 ({target_embd}) 不匹配',
+                f'DMTP hidden_size ({dmtp_embd}) does not match target model ({target_embd})',
+                f'target={target_embd}, dmtp={dmtp_embd}',
+            )
+    return True, cfg, None
+
+
+def extract_template_efforts(template_text, architecture=None, backend='polystrata'):
+    """Extract supported active reasoning effort levels from a Jinja chat template,
+    falling back cleanly to PolyStrata model-family defaults when templates use binary thinking only."""
+    arch = str(architecture or '').strip().lower()
+    if isinstance(template_text, str) and template_text:
+        m = _EFFORT_MAP_RE.search(template_text)
+        if m:
+            raw_pairs = dict(_EFFORT_PAIR_RE.findall(m.group(1)))
+            efforts = [name for name in ACTIVE_EFFORTS if name in raw_pairs]
+            if efforts:
+                coeffs = {name: round(float(raw_pairs[name]), 4) for name in efforts}
+                if backend == 'polystrata' and arch in ('inkling2_loop', 'inkling2') and 'medium' in coeffs:
+                    # PolyStrata's Inkling frontend maps "medium" to 0.4 instead of template's 0.7.
+                    coeffs['medium'] = 0.4
+                return {
+                    'efforts': efforts,
+                    'source': 'template',
+                    'default': 'medium' if 'medium' in efforts else efforts[0],
+                    'coeffs': coeffs,
+                }
+        if 'reasoning_effort' in template_text:
+            found = set()
+            for expr in _EFFORT_COND_RE.findall(template_text):
+                for tok in re.findall(r'''["']([a-zA-Z0-9_-]+)["']''', expr):
+                    if tok in ACTIVE_EFFORTS:
+                        found.add(tok)
+            ordered = [name for name in ACTIVE_EFFORTS if name in found]
+            if len(ordered) >= 2:
+                default_m = _EFFORT_DEFAULT_RE.search(template_text)
+                default_val = default_m.group(1) if default_m and default_m.group(1) in ordered else (
+                    'medium' if 'medium' in ordered else ('high' if 'high' in ordered else ordered[0])
+                )
+                return {
+                    'efforts': ordered,
+                    'source': 'template',
+                    'default': default_val,
+                    'coeffs': {},
+                }
+    if backend == 'polystrata':
+        if arch in ('inkling2_loop', 'inkling2'):
+            return {
+                'efforts': list(ACTIVE_EFFORTS),
+                'source': 'architecture',
+                'default': 'medium',
+                'coeffs': {'minimal': 0.1, 'low': 0.2, 'medium': 0.4, 'high': 0.9, 'xhigh': 0.99, 'max': 0.99},
+            }
+        if arch == 'qwen4exp':
+            return {'efforts': ['low', 'high', 'xhigh'], 'source': 'architecture', 'default': 'high', 'coeffs': {}}
+        if arch == 'gemma4':
+            return {'efforts': [], 'source': 'template', 'default': '', 'coeffs': {}}
+        return {'efforts': ['low', 'medium', 'xhigh'], 'source': 'backend', 'default': 'medium', 'coeffs': {}}
+    return None
+
+
+def inspect_gguf_efforts(model_path, backend='polystrata', template_file=''):
+    """Safely read GGUF header + optional override template to determine reasoning effort options."""
+    tpl_text = ''
+    if template_file:
+        try:
+            tpath = Path(template_file)
+            if tpath.is_file() and tpath.stat().st_size <= MAX_RESOURCE:
+                tpl_text = tpath.read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            tpl_text = ''
+    arch = ''
+    if model_path:
+        try:
+            mpath = Path(model_path)
+            if mpath.is_file() and mpath.suffix.lower() == '.gguf':
+                meta = Inspection({'Backend': backend}, mpath.parent).gguf(mpath)['metadata']
+                arch = meta.get('general.architecture', '')
+                if not tpl_text:
+                    raw_tpl = meta.get('tokenizer.chat_template')
+                    if isinstance(raw_tpl, str):
+                        tpl_text = raw_tpl
+        except Exception:
+            pass
+    return extract_template_efforts(tpl_text, arch, backend)
+
+# Mirrors NInfer's plan_host_kv_page_layout (src/core/host_kv_arena.cpp) and
+# d256_kv_cache_profile (src/ops/kv_cache/d256_profile.h) for 64-token pages.
+NINFER_PAGE_TOKENS = 64
+NINFER_HOST_ALIGN = 256
+NINFER_D256_KV_PLANES = {
+    'bf16': ((256, 2), (256, 2)),
+    'fp16': ((256, 2), (256, 2)),
+    'f16': ((256, 2), (256, 2)),
+    'int8': ((256, 1), (256, 1), (4, 2), (4, 2)),
+    'fp8': ((256, 1), (256, 1), (1, 2), (1, 2)),
+    'rk8v4': ((256, 1), (128, 1), (4, 2), (8, 2)),
+    'rk4v4': ((128, 1), (128, 1), (4, 2), (8, 2)),
+    'rk4v4-e8': ((128, 1), (128, 1), (4, 2), (8, 2)),
+    'rk2v4-e8': ((64, 1), (128, 1), (4, 2), (8, 2)),
+    'nvfp4': ((128, 1), (128, 1), (16, 1), (16, 1)),
+    'k8v4': ((256, 1), (128, 1), (1, 2), (16, 1)),
+    'bf16p': ((384, 1), (384, 1), (8, 1), (8, 1)),
+}
+
+
+def _align_up(value, alignment):
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def ninfer_pool_page_stride(layers, kv_heads, planes, page_tokens=NINFER_PAGE_TOKENS):
+    if layers <= 0 or kv_heads <= 0 or not planes:
+        return 0
+    cursor = 0
+    for _ in range(layers):
+        for leading_extent, dtype_bytes in planes:
+            cursor = _align_up(cursor, NINFER_HOST_ALIGN)
+            cursor += leading_extent * page_tokens * dtype_bytes * kv_heads
+    return _align_up(cursor, NINFER_HOST_ALIGN)
+
+
+def estimate_ninfer_host_kv_capacity(components, parameters):
+    text_cfg = (components.get('text') or {}).get('config') or {}
+    head_dim = text_cfg.get('head_dim')
+    kv_heads = text_cfg.get('num_key_value_heads')
+    if type(head_dim) is not int or head_dim != 256 or type(kv_heads) is not int or kv_heads <= 0:
+        return None
+    kv_type = str(parameters.get('KvType') or 'int8').strip().lower()
+    planes = NINFER_D256_KV_PLANES.get(kv_type)
+    if not planes:
+        return None
+    layer_types = text_cfg.get('layer_types')
+    if isinstance(layer_types, list) and layer_types:
+        text_layers = sum(1 for kind in layer_types if kind == 'full_attention')
+    else:
+        total_layers = text_cfg.get('num_hidden_layers')
+        if type(total_layers) is not int or total_layers <= 0:
+            return None
+        interval = text_cfg.get('full_attention_interval')
+        text_layers = total_layers // interval if type(interval) is int and interval > 0 else total_layers
+    if text_layers <= 0:
+        return None
+    mode = parameters.get('SpeculativeMode') or ('mtp' if parameters.get('MtpDrafts', 0) else 'none')
+    backend_stride = 0
+    backend_layers = 0
+    if mode == 'mtp' and isinstance(components.get('mtp'), dict):
+        mtp_cfg = components['mtp'].get('config') or {}
+        mtp_layers = mtp_cfg.get('num_hidden_layers')
+        backend_layers = mtp_layers if type(mtp_layers) is int and mtp_layers > 0 else 1
+        backend_stride = ninfer_pool_page_stride(backend_layers, kv_heads, planes)
+    elif mode == 'dflash2' and isinstance(components.get('dflash2'), dict):
+        df_cfg = components['dflash2'].get('config') or {}
+        df_layers = df_cfg.get('num_hidden_layers')
+        df_types = df_cfg.get('layer_types')
+        df_heads = df_cfg.get('num_key_value_heads')
+        df_dim = df_cfg.get('head_dim')
+        if (type(df_layers) is int and df_layers > 0 and type(df_heads) is int and df_heads > 0
+                and type(df_dim) is int and df_dim > 0):
+            if isinstance(df_types, list) and df_types:
+                local_layers = sum(1 for kind in df_types if kind == 'sliding_attention')
+                full_df_layers = max(0, df_layers - local_layers)
+            else:
+                full_df_layers = 0 if df_cfg.get('sliding_window') else df_layers
+            if full_df_layers > 0:
+                backend_layers = full_df_layers
+                backend_stride = ninfer_pool_page_stride(full_df_layers, df_heads, ((df_dim, 2), (df_dim, 2)))
+    page_bytes = ninfer_pool_page_stride(text_layers, kv_heads, planes) + backend_stride
+    if page_bytes <= 0:
+        return None
+    context = parameters.get('Context')
+    host_mib = parameters.get('HostMiB')
+    if type(context) is not int or context <= 0 or type(host_mib) is not int or host_mib <= 0:
+        return None
+    mib = 1 << 20
+    host_bytes = host_mib * mib
+    disk_mib = parameters.get('DiskMiB', 0) if parameters.get('DiskEnabled') is not False else 0
+    if type(disk_mib) is not int or disk_mib < 0:
+        disk_mib = 0
+    disk_bytes = disk_mib * mib
+    concurrency = parameters.get('Concurrency', 1)
+    if type(concurrency) is not int or concurrency <= 0:
+        concurrency = 1
+    budget = parameters.get('Budget', 0)
+    reserve = parameters.get('Reserve', 0)
+    window_tokens = ((budget if type(budget) is int and budget > 0 else 0)
+                     + (reserve if type(reserve) is int and reserve > 0 else 0))
+    retained_bytes = host_bytes
+    headroom_bytes = 0
+    ssd_headroom_shortfall = False
+    if disk_bytes > 0:
+        headroom_pages = (window_tokens // NINFER_PAGE_TOKENS) * concurrency
+        headroom_bytes = headroom_pages * page_bytes
+        if headroom_bytes > host_bytes:
+            ssd_headroom_shortfall = True
+        else:
+            retained_bytes = max(host_bytes, host_bytes + disk_bytes - headroom_bytes)
+    recall = parameters.get('RecallStrategy') or 'legacy'
+    private_pages = 2 if (recall == 'layerwise' and mode == 'mtp' and backend_layers > 0) else 0
+    full_pages = (context + NINFER_PAGE_TOKENS - 1) // NINFER_PAGE_TOKENS
+    full_context_bytes = (full_pages + private_pages) * page_bytes
+    required_mib = (full_context_bytes + mib - 1) // mib
+    max_tokens = (retained_bytes // page_bytes) * NINFER_PAGE_TOKENS
+    covers_full_context = (not ssd_headroom_shortfall and max_tokens >= context
+                           and retained_bytes >= full_context_bytes)
+    if disk_bytes > 0:
+        needed_host_bytes = max(headroom_bytes, full_context_bytes + headroom_bytes - disk_bytes)
+        recommended_host_mib = max(host_mib, (needed_host_bytes + mib - 1) // mib)
+    else:
+        recommended_host_mib = required_mib
+    return {
+        'kv_type': kv_type,
+        'speculative_mode': mode,
+        'text_full_attention_layers': text_layers,
+        'backend_full_attention_layers': backend_layers,
+        'page_bytes': page_bytes,
+        'retained_budget_bytes': retained_bytes,
+        'context_tokens': context,
+        'max_retained_tokens': max_tokens,
+        'full_context_bytes': full_context_bytes,
+        'required_mib': required_mib,
+        'recommended_host_mib': recommended_host_mib,
+        'covers_full_context': covers_full_context,
+        'disk_enabled': disk_bytes > 0,
+        'ssd_headroom_shortfall': ssd_headroom_shortfall,
+        'ssd_headroom_mib': (headroom_bytes + mib - 1) // mib if headroom_bytes > 0 else 0,
+        'concurrency': concurrency,
+    }
 
 
 class Incomplete(Exception):
@@ -37,9 +471,10 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k == 'Vision':
+        if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
-        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions'):
+        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
+                   'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
             valid = type(v) is int and 0 <= v <= 2147483647
         else:
             valid = isinstance(v, str) and '\0' not in v and len(v) <= 8192
@@ -57,10 +492,19 @@ def unchecked(reason):
 
 
 class Inspection:
+    POLY_PROJECTORS = {
+        'qwen35moe': ('qwen3vl_merger', 'qwen2.5vl_merger'),
+        'qwen4exp': ('qwen3vl_merger', 'qwen2.5vl_merger'),
+        'gemma4': ('gemma4v',),
+        'inkling2_loop': ('inkling2v',),
+        'inkling2': ('inkling2v',),
+    }
+
     def __init__(self, parameters, base):
         self.p, self.base = parameters, Path(base)
         self.deadline = time.monotonic() + 5
         self.files = {}
+        self._gguf_meta = None
         self.report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
                        'model': {}, 'features': {}, 'checks': []}
 
@@ -130,6 +574,40 @@ class Inspection:
                     return None
                 return read(n).decode('utf-8')
 
+            def skip_strings(count):
+                nonlocal used
+                self.tick()
+                buf = b''
+                pos = 0
+                remaining = count
+                while remaining > 0:
+                    if (remaining & 4095) == 0:
+                        self.tick()
+                    if pos + 8 > len(buf):
+                        tail = buf[pos:]
+                        buf = tail + f.read(1 << 20)
+                        pos = 0
+                        if len(buf) < 8:
+                            raise Invalid('Truncated GGUF directory: ' + path.name)
+                    used += 8
+                    if used > 64 * 1024 * 1024:
+                        raise Incomplete('GGUF metadata read limit reached')
+                    n = struct.unpack_from('<Q', buf, pos)[0]
+                    pos += 8
+                    avail = len(buf) - pos
+                    if n <= avail:
+                        pos += n
+                    else:
+                        skip_len = n - avail
+                        if f.tell() + skip_len > size:
+                            raise Invalid('GGUF metadata exceeds file: ' + path.name)
+                        f.seek(skip_len, 1)
+                        buf = b''
+                        pos = 0
+                    remaining -= 1
+                if pos < len(buf):
+                    f.seek(pos - len(buf), 1)
+
             types = {0:'B', 1:'b', 2:'H', 3:'h', 4:'I', 5:'i', 6:'f', 7:'B', 10:'Q', 11:'q', 12:'d'}
 
             def value(kind, keep=True):
@@ -150,8 +628,7 @@ class Inspection:
                 if subtype in types:
                     skip(count * struct.calcsize(types[subtype]))
                 elif subtype == 8:
-                    for _ in range(count):
-                        string(False)
+                    skip_strings(count)
                 else:
                     raise Incomplete('Unsupported GGUF array type')
                 return {'count': count}
@@ -171,15 +648,26 @@ class Inspection:
                     raise Invalid('Duplicate GGUF metadata key: ' + key[:100])
                 keys.add(key)
                 kind = number('I')
-                keep = key == 'tokenizer.chat_template' or key.startswith(('general.', 'split.')) or key.endswith(('.block_count', '.context_length', '.expert_count', '.nextn_predict_layers'))
+                keep = (key == 'tokenizer.chat_template'
+                        or key.startswith(('general.', 'split.'))
+                        or key.endswith(('.block_count', '.context_length', '.expert_count',
+                                         '.nextn_predict_layers', '.embedding_length'))
+                        or key in {'clip.has_vision_encoder', 'clip.projector_type',
+                                   'clip.vision.projector_type', 'clip.vision.projection_dim',
+                                   'tokenizer.ggml.model', 'tokenizer.ggml.pre'}
+                        or (key.startswith('tokenizer.ggml.') and key.endswith('_token_id')))
                 result = value(kind, keep)
-                if keep or key in {'tokenizer.ggml.tokens', 'tokenizer.chat_template'}:
+                if keep or key in {'tokenizer.ggml.tokens', 'tokenizer.ggml.merges', 'tokenizer.chat_template'}:
                     metadata[key] = result
             from model_health_ninfer.formats import GGUF_FORMATS_BY_TYPE
             blocks = {k: (v.block_elements, v.block_bytes) for k, v in GGUF_FORMATS_BY_TYPE.items()}
             blocks.update({0:(1,4), 1:(1,2), 3:(32,20), 7:(32,24), 9:(32,40), 15:(256,292),
                            24:(1,1), 25:(1,2), 26:(1,4), 27:(1,8), 28:(1,8), 30:(1,2),
-                           142:(128,34), 143:(128,28)})
+                           34:(256,54), 35:(256,66), 39:(32,17), 40:(64,36), 41:(128,18),
+                           42:(64,18), 43:(1,1),
+                           44:(16,2), 45:(16,4), 46:(16,6), 47:(16,8), 48:(16,10), 49:(16,12),
+                           142:(128,34), 143:(128,28), 144:(128,34), 145:(128,26),
+                           146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58)})
             names, spans, unknown = set(), [], set()
             alignment = metadata.get('general.alignment', 32)
             if type(alignment) is not int or not 1 <= alignment <= 1048576 or alignment & (alignment - 1):
@@ -231,7 +719,7 @@ class Inspection:
                 pm = part['metadata']
                 if (pm.get('split.no') != index or pm.get('split.count') != count
                         or pm.get('split.tensors.count') != meta.get('split.tensors.count')
-                        or pm.get('general.architecture') != meta.get('general.architecture')):
+                        or ('general.architecture' in pm and pm.get('general.architecture') != meta.get('general.architecture'))):
                     raise Invalid('Inconsistent GGUF shard metadata')
                 if names & part['names']:
                     raise Invalid('Duplicate tensors across GGUF shards')
@@ -246,6 +734,7 @@ class Inspection:
         tokenizer = meta.get('tokenizer.ggml.tokens', {})
         if not isinstance(tokenizer, dict):
             raise Invalid('Expected GGUF tokenizer token array')
+        self._gguf_meta = meta
         self.report['model'] = dict(name=str(meta.get('general.name', path.name))[:160],
             format='GGUF', version=first['version'], architecture=arch or 'unknown',
             tensors=len(names), files=count, bytes=total,
@@ -258,7 +747,22 @@ class Inspection:
         self.check('gguf_directory', 'pass', 'GGUF 目录与分片检查通过', 'GGUF directory and shards checked', f'{len(names)} tensors / {count} files')
         if unknown:
             self.check('gguf_types', 'unknown', '部分量化格式尚未验证尺寸', 'Some quantization sizes are unverified', ', '.join(map(str, sorted(unknown))))
-        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8')}
+        tpl_text = meta.get('tokenizer.chat_template') if isinstance(meta.get('tokenizer.chat_template'), str) else ''
+        if self.p.get('ChatTemplateFile'):
+            try:
+                tpath = Path(self.p['ChatTemplateFile'])
+                if tpath.is_file() and tpath.stat().st_size <= MAX_RESOURCE:
+                    tpl_text = tpath.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                pass
+        effort_info = extract_template_efforts(tpl_text, arch, self.p['Backend'])
+        if effort_info is not None:
+            self.report['model']['reasoning_efforts'] = effort_info['efforts']
+            self.report['model']['reasoning_effort_source'] = effort_info['source']
+            self.report['model']['default_reasoning_effort'] = effort_info['default']
+            if effort_info.get('coeffs'):
+                self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
+        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
@@ -267,68 +771,352 @@ class Inspection:
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
+            if arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
+                draft_path = self.path(self.p['DraftModel'])
+                if draft_path.suffix.lower() != '.gguf':
+                    err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
+                    self.check(err_code, 'error',
+                               'PolyStrata KVMem 外部草稿仅支持同架构 MTP GGUF，不支持 DFlash2/safetensors',
+                               'External draft under PolyStrata KVMem supports homogeneous MTP GGUF only (not DFlash2/safetensors)',
+                               str(draft_path.name), 'config', 'disable_speculative')
+                elif self.required_file(draft_path, 'draft', '外部 MTP 草稿模型', 'External MTP draft model', 'disable_speculative'):
+                    draft_info = self.gguf(draft_path)
+                    ok_mtp, src_layer, err = validate_polystrata_external_mtp(arch, meta, draft_info)
+                    if not ok_mtp:
+                        code, zh, en, detail = err
+                        self.check(code, 'error', zh, en, detail, 'config', 'disable_speculative')
+                    else:
+                        had_embedded = self.report['features'].get('mtp') == 'present'
+                        self.report['features']['mtp'] = 'external'
+                        self.check(
+                            'poly_external_mtp', 'pass',
+                            '已配置外部 MTP GGUF，将覆盖并忽略模型自带 MTP 头' if had_embedded else '已配置外部 MTP GGUF',
+                            'External MTP GGUF configured; embedded MTP head will be ignored' if had_embedded else 'External MTP GGUF configured',
+                            f'blk.{src_layer} ({draft_path.name})', 'config',
+                        )
+            if arch == 'qwen4exp':
+                dmtp_raw = str(self.p.get('DmtpDir') or '').strip()
+                drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+                mode = self.p.get('SpeculativeMode') or ('dmtp' if dmtp_raw else ('mtp' if drafts else 'none'))
+                has_mtp = self.report['features'].get('mtp') in ('present', 'external')
+                auto_dmtp = find_adjacent_polystrata_dmtp_dir(path)
+                if auto_dmtp is not None:
+                    self.report['features']['dmtp'] = 'present'
+                    self.report['model']['dmtp_dir'] = str(auto_dmtp)
+                else:
+                    self.report['features']['dmtp'] = 'missing'
+                if mode == 'dmtp' or dmtp_raw:
+                    resolved_dmtp = auto_dmtp if dmtp_raw.lower() == 'auto' else (self.path(dmtp_raw) if dmtp_raw else auto_dmtp)
+                    if resolved_dmtp is None:
+                        if dmtp_raw.lower() == 'auto':
+                            self.check(
+                                'poly_dmtp_auto_fallback', 'warning',
+                                '未检测到本地 Qwen4 DMTP 目录，将自动回退到 MTP-3（可下载 Piggy12/Qwen4-35B-A3B-dmtp 启用 DMTP）',
+                                'No local Qwen4 DMTP directory detected; falling back to MTP-3 (download Piggy12/Qwen4-35B-A3B-dmtp to enable DMTP)',
+                                'Piggy12/Qwen4-35B-A3B-dmtp', 'config',
+                            )
+                        else:
+                            self.check(
+                                'poly_dmtp_dir_missing', 'error',
+                                'DMTP 模式需要指定本地 DMTP 权重目录（如 Piggy12/Qwen4-35B-A3B-dmtp）',
+                                'DMTP mode requires a local DMTP safetensors directory (e.g. Piggy12/Qwen4-35B-A3B-dmtp)',
+                                'DmtpDir', 'config', 'disable_speculative',
+                            )
+                    else:
+                        ok_dmtp, _cfg, err = validate_polystrata_dmtp_dir(arch, meta, resolved_dmtp, has_mtp=has_mtp)
+                        if not ok_dmtp:
+                            code, zh, en, detail = err
+                            self.check(code, 'error', zh, en, detail, 'config', 'disable_speculative')
+                        else:
+                            self.report['features']['dmtp'] = 'present'
+                            self.report['model']['dmtp_dir'] = str(resolved_dmtp)
+                            self.check(
+                                'poly_dmtp', 'pass',
+                                '已就绪 Qwen4 DMTP 级联草稿目录',
+                                'Qwen4 DMTP cascade drafter directory validated',
+                                str(resolved_dmtp.name), 'config',
+                            )
+            elif self.p.get('SpeculativeMode') == 'dmtp' or self.p.get('DmtpDir'):
+                self.check(
+                    'poly_dmtp_arch_unsupported', 'error',
+                    f'DMTP 投机解码仅支持 Qwen4 (qwen4exp)，当前架构为 {arch}',
+                    f'DMTP speculative decoding is supported only for Qwen4 (qwen4exp); got {arch}',
+                    f'arch={arch}', 'config', 'disable_speculative',
+                )
             if arch=='gemma4':
-                self.report['features']['mtp']='external'
-                if self.p.get('SpeculativeMode') in ('mtp','guess') or self.p.get('MtpDrafts',0)>0:
-                    draft=self.p.get('DraftModel')
+                drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
+                mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
+                draft = self.p.get('DraftModel')
+                if self.p.get('RecallStrategy', 'legacy') == 'layerwise' and mode == 'guess':
+                    self.report['features']['mtp'] = 'external'
                     if not draft:
-                        self.check('gemma_assistant_missing','error','Gemma 4 MTP 需要匹配的 assistant GGUF','Gemma 4 MTP requires its matching assistant GGUF','DraftModel','config')
-                    elif self.required_file(self.path(draft),'draft','草稿模型','Draft model'):
-                        assistant=self.gguf(self.path(draft))['metadata']
-                        if assistant.get('general.architecture')!='gemma4-assistant':
-                            self.check('gemma_assistant_arch','error','Gemma 草稿架构不匹配','Gemma assistant architecture does not match',str(assistant.get('general.architecture')),'config')
-            if arch == 'inkling2_loop':
-                self.report['features'].update(vision='unsupported', mtp='external')
-                if self.p.get('Vision'):
-                    self.check('inkling_vision', 'error', 'Inkling 2 Mini 的 KVMem 接入只支持文本', 'KVMem Inkling 2 Mini supports text only', 'Vision', 'config', 'disable_vision')
+                        self.check('gemma_assistant_missing', 'error', 'Gemma 4 Guess 需要匹配的 assistant GGUF', 'Gemma 4 Guess requires its matching assistant GGUF', 'DraftModel', 'config', 'disable_speculative')
+                    elif self.required_file(self.path(draft), 'draft', '草稿模型', 'Draft model', 'disable_speculative'):
+                        assistant = self.gguf(self.path(draft))['metadata']
+                        if assistant.get('general.architecture') != 'gemma4-assistant':
+                            self.check('gemma_assistant_arch', 'error', 'Gemma 草稿架构不匹配', 'Gemma assistant architecture does not match', str(assistant.get('general.architecture')), 'config', 'disable_speculative')
+                else:
+                    self.report['features']['mtp'] = 'unsupported'
+                    if mode in ('mtp', 'guess') or drafts > 0 or draft:
+                        self.check('gemma_mtp_unsupported', 'error',
+                                   '当前 PolyStrata KVMem 暂未启用 Gemma 4 外部 assistant MTP，请关闭投机解码',
+                                   'PolyStrata KVMem does not yet enable external Gemma 4 assistant MTP; disable speculative decoding',
+                                   'SpeculativeMode', 'config', 'disable_speculative')
+            if arch in ('inkling2_loop', 'inkling2'):
+                self.report['features']['mtp'] = 'external'
+                if kv == 'q8_0' and self.p.get('Concurrency', 1) > 1:
+                    self.check('inkling_q8_single_sequence', 'warning',
+                               'Inkling 2 的 Q8_0 KV 仅支持单活跃请求，并发请求将自动串行执行；多请求并发请切换 FP8 或 FP16 KV',
+                               'Inkling 2 Q8_0 KV runs one active sequence at a time and serializes concurrent requests; use FP8 or FP16 KV for concurrent batching',
+                               f'Concurrency={self.p.get("Concurrency")}', 'config')
                 drafts = self.p.get('DraftTokens', self.p.get('MtpDrafts', 0))
                 mode = self.p.get('SpeculativeMode', 'mtp' if drafts else 'none')
                 draft = self.p.get('DraftModel')
                 if mode != 'none' or drafts or draft:
                     if mode != 'mtp' or not draft:
-                        self.check('inkling_draft', 'error', 'Inkling 2 Mini 需要配套的 dSpark GGUF', 'Inkling 2 Mini requires its matching dSpark GGUF', 'DraftModel', 'config')
-                    elif self.required_file(self.path(draft), 'dspark_file', 'dSpark 草稿模型', 'dSpark draft model'):
+                        self.check('inkling_draft', 'error', 'Inkling 2 Mini 需要配套的 dSpark GGUF', 'Inkling 2 Mini requires its matching dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
+                    elif self.required_file(self.path(draft), 'dspark_file', 'dSpark 草稿模型', 'dSpark draft model', 'disable_speculative'):
                         asset = self.gguf(self.path(draft))
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
-                            self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config')
-        if self.p.get('Vision') and not (self.p['Backend'] == 'polystrata' and arch == 'inkling2_loop'):
-            if self.p['Backend'] == 'polystrata':
-                explicit = self.p.get('Mmproj')
-                if explicit:
-                    projector = self.path(explicit)
-                else:
-                    exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                    candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                    projector = candidates[0] if len(candidates) == 1 else None
+                            self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
+        if self.p['Backend'] == 'polystrata':
+            projector = self._resolve_polystrata_projector(path)
+            vision_worker, worker_is_hip = self._resolve_polystrata_vision_worker()
+            gpu = self.p.get('Gpu', '')
+            overlay_supported = (
+                not worker_is_hip
+                and ',' not in gpu
+                and self.p.get('RecallStrategy', 'legacy') != 'layerwise'
+            )
+            if self.p.get('Vision'):
+                proj_info = None
                 if projector is None:
                     self.check('projector_missing', 'error', '请在“模板与图像 → 图像配套文件”选择匹配的视觉投影文件', 'Select the matching projector in Templates & vision > Vision assets', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
                 elif projector.suffix.lower() != '.gguf':
                     self.check('projector_invalid', 'error', '视觉投影文件必须是 GGUF', 'Vision projector must be a GGUF file', str(projector), 'config', 'disable_vision')
                 elif self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
                     try:
-                        self.gguf(projector)
+                        proj_info = self.gguf(projector)
                         self.report['features']['vision'] = 'present'
                     except (Invalid, UnicodeError) as e:
                         self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
-                worker = self.path(self.p.get('Worker', ''))
-                vision_worker = self.path(self.p['VisionWorker']) if self.p.get('VisionWorker') else worker.parent / 'strata-vision.exe'
-                self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
-                self.check('projector_pair', 'unknown', '视觉投影与文本模型的配对兼容性未验证', 'Projector/model pairing is unverified', layer='worker')
+                worker_ok = vision_worker is not None and self.required_file(vision_worker, 'vision_worker', '视觉 worker', 'Vision worker', 'disable_vision')
+                if self.p.get('VisionResidency') == 'overlay':
+                    if worker_is_hip:
+                        self.check('poly_vision_overlay_hip', 'error',
+                                   'PolyStrata AMD HIP 暂不支持 GPU Overlay（GPU 按需加载与自动卸载），请改选 GPU 常驻或 CPU',
+                                   'PolyStrata GPU Overlay (on-demand GPU load/unload) is not supported on AMD HIP; select GPU resident or CPU',
+                                   'VisionResidency=overlay', 'config')
+                    elif ',' in gpu:
+                        self.check('poly_vision_overlay_multigpu', 'error',
+                                   'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
+                                   'PolyStrata GPU Overlay requires a single NVIDIA GPU',
+                                   f'Gpu={gpu}', 'config')
+                    elif self.p.get('RecallStrategy', 'legacy') == 'layerwise':
+                        self.check('poly_vision_overlay_layerwise', 'error',
+                                   'PolyStrata 分层召回暂不支持 GPU Overlay',
+                                   'PolyStrata layerwise recall does not support GPU Overlay',
+                                   'RecallStrategy=layerwise', 'config')
+                    else:
+                        self.check('poly_vision_overlay', 'pass',
+                                   '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
+                                   'GPU Overlay enabled (loads vision encoder on demand and returns expert VRAM when idle)',
+                                   'VisionResidency=overlay', 'config')
+                if proj_info is not None:
+                    self.check_projector_pair(meta, arch, proj_info['metadata'], 'polystrata', projector.name)
+                    if worker_ok and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                        self.report['model']['vision_auto_ready'] = True
+                        self.report['model']['mmproj'] = str(projector)
+                        self.report['model']['vision_overlay_supported'] = overlay_supported
+            elif (projector is not None and projector.is_file() and projector.suffix.lower() == '.gguf'
+                  and vision_worker is not None and vision_worker.is_file()):
+                try:
+                    proj_info = self.gguf(projector)
+                except (Invalid, UnicodeError, OSError):
+                    proj_info = None
+                if proj_info is not None and self._projector_is_compatible(meta, arch, proj_info['metadata'], 'polystrata'):
+                    self.report['features']['vision'] = 'present'
+                    self.report['model']['vision_auto_ready'] = True
+                    self.report['model']['mmproj'] = str(projector)
+                    self.report['model']['vision_overlay_supported'] = overlay_supported
+        elif self.p.get('Vision'):
+            explicit = self.p.get('Mmproj')
+            exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+            candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+            if not explicit and len(candidates) != 1:
+                self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
             else:
-                explicit = self.p.get('Mmproj')
-                exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
-                candidates = exact or sorted(p for p in path.parent.iterdir() if p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
-                if not explicit and len(candidates) != 1:
-                    self.check('projector_missing', 'error', '请选择匹配的视觉投影文件', 'Select the matching vision projector', 'Mmproj: no unique adjacent GGUF', 'config', 'disable_vision')
-                else:
-                    projector = self.path(explicit) if explicit else candidates[0]
-                    if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
-                        try:
-                            self.gguf(projector)
-                            self.report['features']['vision'] = 'present'
-                            self.check('projector_pair', 'unknown', '视觉文件已找到，配对兼容性由加载检查', 'Projector found; pairing is checked when loading', str(projector), 'worker')
-                        except (Invalid, UnicodeError) as e:
-                            self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+                projector = self.path(explicit) if explicit else candidates[0]
+                if self.required_file(projector, 'projector', '视觉投影文件', 'Vision projector', 'disable_vision'):
+                    try:
+                        proj_info = self.gguf(projector)
+                        self.report['features']['vision'] = 'present'
+                        self.check_projector_pair(meta, arch, proj_info['metadata'], self.p['Backend'], str(projector))
+                    except (Invalid, UnicodeError) as e:
+                        self.check('projector_invalid', 'error', '视觉投影文件损坏', 'Invalid vision projector', str(e), 'config', 'disable_vision')
+
+    def _resolve_polystrata_projector(self, path):
+        explicit = self.p.get('Mmproj')
+        if explicit:
+            return self.path(explicit)
+        exact = [p for p in (path.with_name(path.stem + '-mmproj.gguf'), path.with_name('mmproj-' + path.stem + '.gguf')) if p.is_file()]
+        candidates = exact or sorted(p for p in path.parent.iterdir() if p != path and p.is_file() and 'mmproj' in p.name.lower() and p.suffix.lower() == '.gguf')
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _resolve_polystrata_vision_worker(self):
+        worker_raw = self.p.get('Worker', '')
+        worker = self.path(worker_raw)
+        gpu = self.p.get('Gpu', '')
+        worker_dir = worker.parent if worker_raw else None
+        worker_is_hip = (
+            (worker_dir is not None and (
+                (worker_dir / 'rocm' / 'bin' / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'amdhip64_7.dll').is_file()
+                or (worker_dir / 'rocm' / 'lib' / 'libamdhip64.so').is_file()))
+            or bool(self.p.get('RocmPath'))
+            or bool(re.fullmatch(r'GPU-[0-9a-fA-F]{32}|[0-9]{1,10}', gpu))
+        )
+        if self.p.get('VisionWorker'):
+            vision_worker = self.path(self.p['VisionWorker'])
+            if vision_worker.stem.lower() == 'strata-vision-hip':
+                worker_is_hip = True
+            return vision_worker, worker_is_hip
+        if worker_dir is None and not self.p.get('Vision'):
+            return None, worker_is_hip
+        search_dir = worker.parent
+        def pick_bin(stem):
+            exe = search_dir / (stem + '.exe')
+            plain = search_dir / stem
+            if os.name != 'nt' and plain.is_file():
+                return plain
+            if exe.is_file():
+                return exe
+            return exe if (os.name == 'nt' or worker.suffix.lower() == '.exe' or not worker_raw) else plain
+        cpu_vision = pick_bin('strata-vision')
+        hip_vision = pick_bin('strata-vision-hip')
+        if worker_is_hip:
+            if self.p.get('VisionResidency') == 'cpu':
+                vision_worker = cpu_vision if cpu_vision.is_file() else (hip_vision if hip_vision.is_file() else cpu_vision)
+            else:
+                vision_worker = hip_vision if hip_vision.is_file() else cpu_vision
+        else:
+            vision_worker = cpu_vision
+        return vision_worker, worker_is_hip
+
+    def _projector_is_compatible(self, text_meta, arch, proj_meta, backend):
+        if proj_meta.get('general.architecture') != 'clip':
+            return False
+        if 'clip.has_vision_encoder' in proj_meta and not proj_meta['clip.has_vision_encoder']:
+            return False
+        proj_type = proj_meta.get('clip.projector_type') or proj_meta.get('clip.vision.projector_type') or ''
+        proj_dim = proj_meta.get('clip.vision.projection_dim')
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        if type(proj_dim) is int and type(text_embd) is int and proj_dim != text_embd:
+            return False
+        expected_types = self.POLY_PROJECTORS.get(arch) if backend == 'polystrata' else None
+        if expected_types and isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
+            return False
+        return True
+
+    def check_projector_pair(self, text_meta, arch, proj_meta, backend, label=''):
+        proj_arch = proj_meta.get('general.architecture')
+        if proj_arch != 'clip':
+            self.check('projector_pair', 'error', '所选视觉投影文件不是 CLIP/mmproj GGUF',
+                       'Selected vision projector is not a CLIP mmproj GGUF',
+                       f'general.architecture={proj_arch}', 'worker', 'disable_vision')
+            return
+        if 'clip.has_vision_encoder' in proj_meta and not proj_meta['clip.has_vision_encoder']:
+            self.check('projector_pair', 'error', '视觉投影文件未包含视觉编码器',
+                       'Vision projector declares no vision encoder', label, 'worker', 'disable_vision')
+            return
+        proj_type = proj_meta.get('clip.projector_type') or proj_meta.get('clip.vision.projector_type') or ''
+        proj_dim = proj_meta.get('clip.vision.projection_dim')
+        text_embd = text_meta.get(arch + '.embedding_length') if arch else None
+        if type(proj_dim) is int and type(text_embd) is int and proj_dim != text_embd:
+            self.check('projector_pair', 'error', '视觉投影输出维度与文本模型不匹配',
+                       'Vision projector projection_dim does not match model embedding_length',
+                       f'projection_dim={proj_dim}, {arch}.embedding_length={text_embd}', 'worker', 'disable_vision')
+            return
+        expected_types = self.POLY_PROJECTORS.get(arch) if backend == 'polystrata' else None
+        if expected_types and isinstance(proj_type, str) and proj_type and proj_type not in expected_types:
+            self.check('projector_pair', 'error', '视觉投影架构与当前文本模型不匹配',
+                       'Vision projector type does not match the selected model architecture',
+                       f'projector={proj_type}, expected={"/".join(expected_types)} for {arch}', 'worker', 'disable_vision')
+            return
+        dim_ok = type(proj_dim) is int and proj_dim > 0 and proj_dim == text_embd
+        type_ok = (not expected_types) or (isinstance(proj_type, str) and proj_type in expected_types)
+        if dim_ok and type_ok:
+            detail = f'{proj_type} · projection_dim={proj_dim}' if proj_type else f'projection_dim={proj_dim}'
+            self.check('projector_pair', 'pass', '视觉投影类型与嵌入维度与文本模型匹配',
+                       'Vision projector type and embedding width match the text model', detail, 'worker')
+        else:
+            detail = f'projector={proj_type}' if proj_type else label
+            self.check('projector_pair', 'unknown', '视觉投影缺少完整配对元数据，加载时由引擎校验',
+                       'Vision projector lacks complete pairing metadata; verified on load', detail, 'worker')
+
+    def check_tokenizer_pair(self, directory):
+        tok_path = directory / 'tokenizer.json'
+        if not self._gguf_meta:
+            self.check('tokenizer_pair', 'unknown', '外部分词器与模型的语义一致性未验证',
+                       'External tokenizer/model semantic pairing is unverified', layer='worker')
+            return
+        try:
+            size = self.track(tok_path)
+            if size > MAX_RESOURCE:
+                self.check('tokenizer_pair', 'unknown', '外部 tokenizer.json 超出静态检查大小限制',
+                           'External tokenizer.json exceeds inspection size limit', tok_path.name, 'worker')
+                return
+            tok_cfg = json.loads(tok_path.read_text(encoding='utf-8'))
+            if not isinstance(tok_cfg, dict):
+                raise ValueError('Expected a JSON object')
+        except (OSError, ValueError, UnicodeError, Invalid) as e:
+            self.check('tokenizer_pair', 'error', '外部 tokenizer.json 无法解析',
+                       'External tokenizer.json cannot be parsed', str(e), 'worker', 'clear_tokenizer')
+            return
+        meta = self._gguf_meta
+        mismatches = []
+        model_vocab = (meta.get('tokenizer.ggml.tokens') or {}).get('count')
+        tok_vocab = tok_cfg.get('vocab_size')
+        if type(model_vocab) is int and model_vocab > 0 and type(tok_vocab) is int and tok_vocab != model_vocab:
+            mismatches.append(f'vocab_size={tok_vocab} != {model_vocab}')
+        model_merges = (meta.get('tokenizer.ggml.merges') or {}).get('count')
+        tok_merges = tok_cfg.get('n_merges')
+        if type(model_merges) is int and model_merges > 0 and type(tok_merges) is int and tok_merges != model_merges:
+            mismatches.append(f'n_merges={tok_merges} != {model_merges}')
+        model_tok_type = meta.get('tokenizer.ggml.model')
+        tok_model = tok_cfg.get('model')
+        if isinstance(model_tok_type, str) and model_tok_type and isinstance(tok_model, str) and tok_model and tok_model != model_tok_type:
+            mismatches.append(f'model={tok_model} != {model_tok_type}')
+        expected_pre = 'gemma4' if model_tok_type == 'gemma4' else (
+            meta.get('tokenizer.ggml.pre') or ('qwen35' if model_tok_type == 'gpt2' else None))
+        tok_pre = tok_cfg.get('pre')
+        if isinstance(expected_pre, str) and expected_pre and isinstance(tok_pre, str) and tok_pre and tok_pre != expected_pre:
+            mismatches.append(f'pre={tok_pre} != {expected_pre}')
+        special_ids = tok_cfg.get('special_ids')
+        if isinstance(special_ids, dict):
+            for key, value in special_ids.items():
+                if key in meta and type(meta[key]) is int and type(value) is int and value != meta[key]:
+                    mismatches.append(f'{key}={value} != {meta[key]}')
+        if mismatches:
+            self.check('tokenizer_pair', 'error', '外部分词器与当前模型不匹配',
+                       'External tokenizer does not match the selected model',
+                       '; '.join(mismatches), 'worker', 'clear_tokenizer')
+            return
+        merges_ok = (type(model_merges) is not int or model_merges <= 0) or (tok_merges == model_merges)
+        model_ok = (not isinstance(model_tok_type, str) or not model_tok_type) or (tok_model == model_tok_type)
+        if type(model_vocab) is int and model_vocab > 0 and tok_vocab == model_vocab and merges_ok and model_ok:
+            parts = [str(tok_model or 'unknown')]
+            if tok_pre:
+                parts.append(f'pre={tok_pre}')
+            parts.append(f'vocab={tok_vocab}')
+            if type(tok_merges) is int:
+                parts.append(f'merges={tok_merges}')
+            self.check('tokenizer_pair', 'pass', '外部分词器元数据与当前模型匹配',
+                       'External tokenizer metadata matches the selected model',
+                       ' · '.join(parts), 'worker')
+        else:
+            self.check('tokenizer_pair', 'unknown', '外部分词器缺少完整配对元数据，语义一致性未验证',
+                       'External tokenizer lacks complete pairing metadata; semantic pairing is unverified', layer='worker')
 
     def inspect_ninfer(self, path):
         from model_health_ninfer.reader import Artifact
@@ -408,6 +1196,43 @@ class Inspection:
                 mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
                 if mode in ('mtp','dflash2') and mode not in components:
                     self.check('no_draft', 'error', '模型缺少所选推测解码组件', 'Selected speculative component missing', mode, 'config', 'disable_speculative')
+                capacity = estimate_ninfer_host_kv_capacity(components, self.p)
+                if capacity is not None:
+                    self.report['model']['host_kv_capacity'] = capacity
+                    tag = capacity['kv_type'] + (
+                        '+' + capacity['speculative_mode'].upper()
+                        if capacity['backend_full_attention_layers'] > 0 else '')
+                    budget_mib = capacity['retained_budget_bytes'] // (1 << 20)
+                    page_mib = capacity['page_bytes'] / float(1 << 20)
+                    detail = (
+                        f"{tag} · {capacity['page_bytes']:,} B ({page_mib:.2f} MiB)/64-tok page · "
+                        f"budget {budget_mib:,} MiB -> max {capacity['max_retained_tokens']:,} tokens "
+                        f"(Context {capacity['context_tokens']:,}; 1 full session needs >= {capacity['required_mib']:,} MiB)"
+                    )
+                    if capacity['concurrency'] > 1:
+                        detail += f"; Concurrency={capacity['concurrency']} may need up to {capacity['required_mib'] * capacity['concurrency']:,} MiB"
+                    if capacity['ssd_headroom_shortfall']:
+                        ssd_detail = (
+                            f"SSD requires HostMiB >= {capacity['ssd_headroom_mib']:,} MiB for active B+R transfer window; "
+                            + detail
+                        )
+                        self.check(
+                            'host_kv_capacity', 'warning',
+                            'RAM 历史预算低于 SSD 传输窗口或完整上下文需求',
+                            'RAM history budget is below the SSD transfer window or full-context requirement',
+                            ssd_detail, 'config', 'raise_host_mib')
+                    elif not capacity['covers_full_context']:
+                        self.check(
+                            'host_kv_capacity', 'warning',
+                            '历史 KV 缓存预算不足以覆盖完整上下文',
+                            'History KV cache budget cannot cover the full context',
+                            detail, 'config', 'raise_host_mib')
+                    else:
+                        self.check(
+                            'host_kv_capacity', 'pass',
+                            '历史 KV 缓存预算可覆盖完整上下文',
+                            'History KV cache budget covers the full context',
+                            detail, 'config')
                 # Read only small resources; tokenizer vocabulary and all tensor payloads stay unread.
                 resource_bytes = 0
                 for component, body in components.items():
@@ -534,9 +1359,13 @@ class Inspection:
             if self.p['Backend'] == 'polystrata' and self.p.get('Tokenizer'):
                 directory = self.path(self.p['Tokenizer'])
                 merge='merges.json' if (directory/'merges.json').is_file() else 'merges.txt'
+                tok_json_ok = False
                 for name in ('vocab.json', merge, 'tokenizer.json', 'token_type.json', 'chat_template.jinja'):
-                    self.required_file(directory / name, 'poly_tokenizer', '外部 tokenizer 资源', 'External tokenizer resource')
-                self.check('tokenizer_pair', 'unknown', '外部分词器与模型的语义一致性未验证', 'External tokenizer/model semantic pairing is unverified', layer='worker')
+                    ok = self.required_file(directory / name, 'poly_tokenizer', '外部 tokenizer 资源', 'External tokenizer resource', 'clear_tokenizer')
+                    if name == 'tokenizer.json':
+                        tok_json_ok = ok
+                if tok_json_ok:
+                    self.check_tokenizer_pair(directory)
             if self.p.get('DraftModel'):
                 self.required_file(self.path(self.p['DraftModel']), 'draft_model', '外部草稿模型文件', 'External draft model file')
             if self.p.get('Worker'):

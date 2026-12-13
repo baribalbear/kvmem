@@ -81,6 +81,23 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'only supported by NInfer'):
             self.plan('llamacpp', Vision=True, VisionResidency='overlay')
 
+    def test_polystrata_gpu_vision_overlay_config_validation(self):
+        base = dict(Backend='polystrata', Model=str(self.models['llamacpp']), Worker=str(self.worker),
+                    Gpu=GPU, Vision=True, VisionResidency='overlay')
+        poly_cfg = lambda **kw: {'schema_version': 1, 'parameters': {**base, **kw}}
+        ok = normalize(poly_cfg(), ['polystrata'])
+        self.assertEqual(ok['parameters']['VisionResidency'], 'overlay')
+        with self.assertRaisesRegex(ValueError, 'single NVIDIA GPU'):
+            normalize(poly_cfg(Gpu=GPU + ',GPU-00000000-0000-0000-0000-000000000002'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'AMD HIP'):
+            normalize(poly_cfg(RocmPath='C:/rocm'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'AMD HIP'):
+            normalize(poly_cfg(Gpu='GPU-' + 'a' * 32), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'layerwise'):
+            normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        with self.assertRaisesRegex(ValueError, 'resident, overlay or cpu'):
+            normalize(poly_cfg(VisionResidency='invalid'), ['polystrata'])
+
     def test_ninfer_embedding_placement(self):
         caps = {'legacy_query_replay_revision': 1}
         for values in ({}, {'EmbeddingPlacement': 'vram'}):
@@ -216,12 +233,16 @@ class PlanTest(unittest.TestCase):
         result = token_settings('ninfer', dict(Budget=1024, Reserve=512, SinkTokens=0,
                                               RecentTokens=64, Prefill=0, Context=2048))
         self.assertEqual(result['effective']['Prefill'], 512)
-        self.assertEqual(result['effective']['SinkTokens'], 64)
+        self.assertEqual(result['effective']['SinkTokens'], 256)
+        self.assertEqual(result['sources']['SinkTokens'], 'auto')
+        self.assertEqual(result['sources']['RecentTokens'], 'explicit')
 
     def test_invalid_token_capacity_and_small_reserve_fail(self):
         for values in (dict(Budget=128, Reserve=128, SinkTokens=128, RecentTokens=64),
                        dict(Budget=1024, Reserve=1024, Context=1024),
-                       dict(Reserve=64), dict(RecentTokens=0)):
+                       dict(Budget=64, Reserve=128),
+                       dict(Reserve=64),
+                       dict(Budget=128, Reserve=128, RecentTokens=128)):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.plan(**values)
 
@@ -230,7 +251,8 @@ class PlanTest(unittest.TestCase):
                            SinkTokens=65, RecentTokens=64, Context=2048)
         args = result['argv']
         for flag, expected in [('--kvmem-budget', '1280'), ('--kvmem-gen-reserve', '384'),
-                               ('--prefill-chunk', '256'), ('--kvmem-sink-tokens', '64')]:
+                               ('--prefill-chunk', '256'), ('--kvmem-sink-tokens', '128'),
+                               ('--kvmem-recent-tokens', '64')]:
             self.assertEqual(args.count(flag), 1)
             self.assertEqual(args[args.index(flag) + 1], expected)
         self.assertEqual(result['requested_parameters']['Budget'], 1296)

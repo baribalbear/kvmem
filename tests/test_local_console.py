@@ -89,11 +89,13 @@ class ConsoleTests(unittest.TestCase):
         for args in ([], ['--elastic-experts'], ['--threads','8','--elastic-experts'],
                      ['--elastic-experts','--threads','8'], ['--elastic-experts-headroom'],
                      ['--elastic-experts','--elastic-experts-headroom'],
+                     ['--elastic-experts-headroom','--elastic-headroom-mib','auto','--elastic-physical-reserve-mib','512'],
                      ['--elastic-experts-headroom','--elastic-headroom-mib','512','--elastic-physical-reserve-mib','256']):
             self.assertEqual(validate(args)['parameters']['WorkerArgs'],args)
         for args in (['--elastic-experts','--elastic-experts'], ['--elastic-experts','1'],
                      ['--elastic-experts-headroom','--elastic-experts-headroom'],
-                     ['--elastic-headroom-mib','1025'], ['--elastic-physical-reserve-mib','255'],
+                     ['--elastic-headroom-mib','1025'], ['--elastic-headroom-mib','foo'],
+                     ['--elastic-physical-reserve-mib','255'],
                      ['--elastic-headroom-mib','-1'], ['--elastic-physical-reserve-mib','4097'],
                      ['--elastic-headroom-mib','512','--elastic-headroom-mib','256'],
                      ['--threads'], ['--threads','--elastic-experts'], ['--unknown']):
@@ -187,6 +189,9 @@ class ConsoleTests(unittest.TestCase):
                 normalize(Backend='llamacpp', **{'DraftModel': str(draft), **invalid})
 
     def setUp(self):
+        self.update_check_env = patch.dict(os.environ, {'KVMEM_NO_UPDATE_CHECK': '1'})
+        self.update_check_env.start()
+        self.addCleanup(self.update_check_env.stop)
         self.tmp = tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve())
         self.controller = console.Controller(console.ROOT, self.tmp.name, 18199)
         self.capability_stub = patch.object(self.controller, 'worker_capabilities', return_value={
@@ -352,6 +357,24 @@ class ConsoleTests(unittest.TestCase):
         self.controller.active_plan['resolved_scoring']=dict(planned,staging_bytes=16<<20)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
+    def test_layerwise_sample_thinking_observation_and_mismatch(self):
+        planned=self.controller.scoring_from_argv([
+            'worker','--kvmem-recall-strategy','layerwise','--no-kvmem-layerwise-sample-thinking'])
+        self.assertIs(planned['sample_thinking'], False)
+        self.controller.active=self.config
+        self.controller.active_plan={'resolved_scoring':planned}
+        self.controller.log_path.write_text(
+            'KVMEM_RECALL strategy=layerwise current_layer_q=1 query_replay=0 sample_thinking=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 staging_bytes=16777216 '
+            'metadata_bytes=1073741824 activation_metadata_bytes=134217728\n',
+            encoding='utf-8')
+        status=self.controller.status()
+        self.assertTrue(status['scoring_confirmed'])
+        self.assertFalse(status['scoring_mismatch'])
+        self.assertIs(status['effective_scoring']['sample_thinking'], False)
+        self.controller.active_plan['resolved_scoring']=dict(planned,sample_thinking=True)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
     def test_mixed_package_components_are_rejected(self):
         package = Path(self.tmp.name) / 'mixed-package'; package.mkdir()
         asset = package / 'launcher.js'; asset.write_text('original', encoding='utf-8')
@@ -407,15 +430,20 @@ class ConsoleTests(unittest.TestCase):
                'SpeculativeMode':'mtp','DraftTokens':3,'Concurrency':4}}
         self.assertEqual(console.normalize(value,['polystrata'])['parameters']['DraftTokens'],3)
         self.assertEqual(console.normalize(value,['polystrata'])['parameters']['DraftPolicy'],'adaptive')
+        mtp_default={'schema_version':1,'parameters':{'Backend':'polystrata','KvType':'q8_0','SpeculativeMode':'mtp'}}
+        self.assertEqual(console.normalize(mtp_default,['polystrata'])['parameters']['DraftPolicy'],'adaptive')
         thinking={**value['parameters'],'ThinkingMode':'on','ThinkingBudget':128,'ReasoningEffort':'xhigh','PreserveThinking':True}
         self.assertEqual(console.normalize({'schema_version':1,'parameters':thinking},['polystrata'])['parameters']['ThinkingBudget'],128)
+        for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+            with self.subTest(level=level):
+                self.assertEqual(console.normalize({'schema_version':1,'parameters':{**value['parameters'],'ThinkingMode':'on','ReasoningEffort':level}},['polystrata'])['parameters']['ReasoningEffort'],level)
         for kv in ('f16','q8_0','int8','int8k','fp8'):
             with self.subTest(kv=kv):
                 parameters={**value['parameters'],'KvType':kv,'SpeculativeMode':'none','DraftTokens':0}
                 self.assertEqual(console.normalize({'schema_version':1,'parameters':parameters},['polystrata'])['parameters']['KvType'],kv)
         for invalid in ({'DraftTokens':4},{'DraftModel':'draft.gguf'},{'DraftPolicy':'unknown'},
                         {'KvType':'q4_0'},{'Gpu':'GPU-12345678,GPU-87654321'},
-                        {'ReasoningEffort':'max'},{'ThinkingMode':'on','ReasoningEffort':'none'}):
+                        {'ReasoningEffort':'invalid_level'},{'ThinkingMode':'on','ReasoningEffort':'none'}):
             with self.subTest(invalid=invalid),self.assertRaises(ValueError):
                 console.normalize({'schema_version':1,'parameters':{**value['parameters'],**invalid}},['polystrata'])
 
@@ -639,6 +667,169 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(saved['parameters']['Worker'], str(packaged))
             self.assertEqual(controller.draft()['parameters']['Worker'], str(packaged))
 
+    def test_packaged_launch_resets_stale_bundled_runtimes_and_preserves_user_assets(self):
+        root = Path(self.tmp.name)
+        model = root / 'model.gguf'; model.touch()
+        mmproj = root / 'mmproj.gguf'; mmproj.touch()
+        draft_model = root / 'draft.gguf'; draft_model.touch()
+        chat_tpl = root / 'chat.jinja'; chat_tpl.touch()
+        tokenizer = root / 'tokenizer'; tokenizer.mkdir()
+        disk_dir = root / 'ssd'; disk_dir.mkdir()
+        old_root = root / 'old-package'
+        old_worker = old_root / f'strata-poly{EXE}'; old_worker.parent.mkdir(parents=True); old_worker.touch()
+        old_poly_src = old_root / 'backends/polystrata'; old_poly_src.mkdir(parents=True)
+        old_py = old_root / 'python.exe'; old_py.touch()
+        old_vision = old_root / f'strata-vision{EXE}'; old_vision.touch()
+        old_rocm = old_root / 'rocm'; old_rocm.mkdir()
+        old_rad_home = old_root / 'radiance_home'; old_rad_home.mkdir()
+
+        # 1. Packaged PolyStrata CUDA layout resets bundled runtime keys while preserving user assets.
+        cuda_pkg = root / 'poly-cuda-pkg'
+        poly_worker = cuda_pkg / f'workers/polystrata/strata-poly{EXE}'
+        poly_worker.parent.mkdir(parents=True); poly_worker.touch()
+        (poly_worker.parent / f'strata-vision{EXE}').touch()
+        if os.name == 'nt':
+            (poly_worker.parent / 'cublas64_12.dll').touch()
+        else:
+            (poly_worker.parent / 'rocm/lib').mkdir(parents=True)
+            (poly_worker.parent / 'rocm/lib/libamdhip64.so').touch()
+        (cuda_pkg / 'backends/polystrata/serve').mkdir(parents=True)
+        (cuda_pkg / 'backends/polystrata/serve/server.py').write_text('# fixture\n')
+        py_rel = 'runtime/python/python.exe' if os.name == 'nt' else 'runtime/python/bin/python3'
+        (cuda_pkg / py_rel).parent.mkdir(parents=True)
+        (cuda_pkg / py_rel).touch()
+
+        state_cuda = root / 'state-cuda'; state_cuda.mkdir()
+        controller = console.Controller(console.ROOT, state_cuda, 18197, prefer_bundled_worker=True)
+        if 'polystrata' not in controller.backends:
+            controller.backends.append('polystrata')
+        controller.backend_root = cuda_pkg
+        with patch.object(console, 'ROOT', cuda_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['polystrata']),
+                             {'PolystrataSource', 'Python', 'VisionWorker', 'RocmPath'})
+            payload = {
+                'schema_version': 1,
+                'parameters': {
+                    'Backend': 'polystrata',
+                    'Model': str(model),
+                    'Mmproj': str(mmproj),
+                    'DraftModel': str(draft_model),
+                    'SpeculativeMode': 'mtp',
+                    'DraftTokens': 2,
+                    'Tokenizer': str(tokenizer),
+                    'ChatTemplateFile': str(chat_tpl),
+                    'DiskPath': str(disk_dir),
+                    'DiskMiB': 512,
+                    'Gpu': 'GPU-12345678',
+                    'Context': 65536,
+                    'Budget': 8192,
+                    'Worker': str(old_worker),
+                    'PolystrataSource': str(old_poly_src),
+                    'Python': str(old_py),
+                    'VisionWorker': str(old_vision),
+                    'RocmPath': str(old_rocm),
+                },
+            }
+            saved = controller.save(payload)
+            for container in (saved['parameters'], controller.draft()['parameters'],
+                              controller.prefer_packaged_worker(payload['parameters'])):
+                self.assertEqual(container['Worker'], str(poly_worker))
+                for key in ('PolystrataSource', 'Python', 'VisionWorker', 'RocmPath'):
+                    self.assertNotIn(key, container)
+                self.assertEqual(container['Model'], str(model))
+                self.assertEqual(container['Mmproj'], str(mmproj))
+                self.assertEqual(container['DraftModel'], str(draft_model))
+                self.assertEqual(container['Tokenizer'], str(tokenizer))
+                self.assertEqual(container['ChatTemplateFile'], str(chat_tpl))
+                self.assertEqual(container['DiskPath'], str(disk_dir))
+                self.assertEqual(container['Gpu'], 'GPU-12345678')
+                self.assertEqual(container['Context'], 65536)
+                self.assertEqual(container['Budget'], 8192)
+
+        # 2. Packaged PolyStrata HIP layout includes VisionWorker and RocmPath in resets.
+        hip_pkg = root / 'poly-hip-pkg'
+        hip_worker = hip_pkg / f'workers/polystrata/strata-poly{EXE}'
+        hip_worker.parent.mkdir(parents=True); hip_worker.touch()
+        (hip_worker.parent / f'strata-vision-hip{EXE}').touch()
+        if os.name == 'nt':
+            (hip_worker.parent / 'rocm/bin').mkdir(parents=True)
+            (hip_worker.parent / 'rocm/bin/amdhip64_7.dll').touch()
+        else:
+            (hip_worker.parent / 'rocm/lib').mkdir(parents=True)
+            (hip_worker.parent / 'rocm/lib/libamdhip64.so').touch()
+        controller.backend_root = hip_pkg
+        with patch.object(console, 'ROOT', hip_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['polystrata']),
+                             {'VisionWorker', 'RocmPath'})
+
+        # 3. Packaged Radiance layout resets RadianceHome and RocmPath while preserving Model.
+        rad_pkg = root / 'rad-pkg'
+        rad_worker = rad_pkg / f'bin/radiance-kvmem-server{EXE}'
+        rad_worker.parent.mkdir(parents=True); rad_worker.touch()
+        (rad_worker.parent / 'radiance_home/architectures').mkdir(parents=True)
+        (rad_worker.parent / 'radiance_home/kernels').mkdir(parents=True)
+        (rad_worker.parent / 'radiance_home/kernels.rkb').write_bytes(b'rkb')
+        (rad_worker.parent / ('amdhip64_7.dll' if os.name == 'nt' else 'libamdhip64.so')).touch()
+        controller.backend_root = rad_pkg
+        with patch.object(console, 'ROOT', rad_pkg):
+            self.assertEqual(set(controller.bundled_runtime_resets()['radiance']),
+                             {'RadianceHome', 'RocmPath'})
+            rad_migrated = controller.prefer_packaged_worker({
+                'Backend': 'radiance',
+                'Model': str(model),
+                'Worker': str(old_worker),
+                'RadianceHome': str(old_rad_home),
+                'RocmPath': str(old_rocm),
+            })
+            self.assertEqual(rad_migrated['Worker'], str(rad_worker))
+            self.assertNotIn('RadianceHome', rad_migrated)
+            self.assertNotIn('RocmPath', rad_migrated)
+            self.assertEqual(rad_migrated['Model'], str(model))
+
+        # 4. Partial PolyStrata package without bundled runtime assets leaves overrides untouched.
+        partial_pkg = root / 'partial-pkg'
+        partial_worker = partial_pkg / f'workers/polystrata/strata-poly{EXE}'
+        partial_worker.parent.mkdir(parents=True); partial_worker.touch()
+        controller.backend_root = partial_pkg
+        with patch.object(console, 'ROOT', partial_pkg):
+            self.assertEqual(controller.bundled_runtime_resets()['polystrata'], [])
+            partial_migrated = controller.prefer_packaged_worker({
+                'Backend': 'polystrata',
+                'Worker': str(old_worker),
+                'PolystrataSource': str(old_poly_src),
+                'Python': str(old_py),
+                'VisionWorker': str(old_vision),
+                'RocmPath': str(old_rocm),
+            })
+            self.assertEqual(partial_migrated['Worker'], str(partial_worker))
+            self.assertEqual(partial_migrated['PolystrataSource'], str(old_poly_src))
+            self.assertEqual(partial_migrated['Python'], str(old_py))
+            self.assertEqual(partial_migrated['VisionWorker'], str(old_vision))
+            self.assertEqual(partial_migrated['RocmPath'], str(old_rocm))
+
+        # 5. Direct/source launch (prefer_bundled_worker=False) preserves all explicit runtime overrides.
+        source_ctrl = console.Controller(console.ROOT, root / 'state-source', 18197, prefer_bundled_worker=False)
+        if 'polystrata' not in source_ctrl.backends:
+            source_ctrl.backends.append('polystrata')
+        source_ctrl.backend_root = cuda_pkg
+        with patch.object(console, 'ROOT', cuda_pkg):
+            direct = source_ctrl.prefer_packaged_worker({
+                'Backend': 'polystrata',
+                'Model': str(model),
+                'Worker': str(old_worker),
+                'PolystrataSource': str(old_poly_src),
+                'Python': str(old_py),
+                'VisionWorker': str(old_vision),
+                'RocmPath': str(old_rocm),
+                'RadianceHome': str(old_rad_home),
+            })
+            self.assertEqual(direct['Worker'], str(old_worker))
+            self.assertEqual(direct['PolystrataSource'], str(old_poly_src))
+            self.assertEqual(direct['Python'], str(old_py))
+            self.assertEqual(direct['VisionWorker'], str(old_vision))
+            self.assertEqual(direct['RocmPath'], str(old_rocm))
+            self.assertEqual(direct['RadianceHome'], str(old_rad_home))
+
     def test_worker_discovery_separate_console_root_and_bounded_scope(self):
         installation = Path(self.tmp.name) / 'console'
         installation.mkdir()
@@ -720,6 +911,66 @@ class ConsoleTests(unittest.TestCase):
             self.controller.browse_model({'backend':'ninfer'},projector=True)
         self.assertFalse(self.controller.picker_lock.locked())
 
+    def test_browse_fs_filters_modes_paths_and_errors(self):
+        root = Path(self.tmp.name).resolve()
+        sub = root / 'sub_dir'
+        sub.mkdir()
+        gguf = root / 'alpha.gguf'
+        gguf.write_bytes(b'gguf-data')
+        rad = root / 'beta.rad'
+        rad.write_bytes(b'rad-data')
+        tpl = root / 'chat.jinja'
+        tpl.write_text('{{ messages }}', encoding='utf-8')
+        other = root / 'readme.bin'
+        other.write_bytes(b'bin')
+
+        res_model = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'model', 'current_path': str(gguf)})
+        self.assertEqual(Path(res_model['path']), root)
+        self.assertTrue(res_model['can_select_folder'])
+        self.assertTrue(res_model['roots'])
+        self.assertEqual([e['name'] for e in res_model['entries']], ['sub_dir', 'alpha.gguf'])
+
+        res_draft = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'draft', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_draft['entries']], ['sub_dir', 'alpha.gguf'])
+
+        res_mmproj = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'mmproj', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_mmproj['entries']], ['sub_dir', 'alpha.gguf'])
+
+        if 'radiance' in self.controller.backends:
+            res_rad = self.controller.browse_fs({'backend': 'radiance', 'mode': 'model', 'path': str(root)})
+            self.assertEqual([e['name'] for e in res_rad['entries']], ['sub_dir', 'beta.rad'])
+
+        res_tpl = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'template', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_tpl['entries']], ['sub_dir', 'chat.jinja'])
+
+        res_folder = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'folder', 'path': str(root)})
+        self.assertEqual([e['name'] for e in res_folder['entries']], ['sub_dir'])
+
+        res_all = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'model', 'path': str(root), 'show_all': True})
+        names = [e['name'] for e in res_all['entries']]
+        self.assertEqual(names[0], 'sub_dir')
+        self.assertEqual(names[1], 'alpha.gguf')
+        self.assertIn('readme.bin', names)
+        alpha_entry = next(e for e in res_all['entries'] if e['name'] == 'alpha.gguf')
+        bin_entry = next(e for e in res_all['entries'] if e['name'] == 'readme.bin')
+        self.assertTrue(alpha_entry['matches'])
+        self.assertFalse(bin_entry['matches'])
+
+        anchor_res = self.controller.browse_fs({'backend': 'llamacpp', 'mode': 'folder', 'path': root.anchor})
+        self.assertIsNone(anchor_res['parent'])
+        self.assertFalse(anchor_res['can_select_folder'])
+
+        for bad in (
+            {'backend': 'unknown', 'mode': 'model'},
+            {'backend': 'llamacpp', 'mode': 'badmode'},
+            {'backend': 'llamacpp', 'mode': 'model', 'show_all': 'yes'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': 'bad\x00path'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': r'\\server\share\dir'},
+            {'backend': 'llamacpp', 'mode': 'model', 'path': str(root / 'does_not_exist')},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.controller.browse_fs(bad)
+
     @unittest.skipUnless(os.name == 'nt', 'Windows canonical launcher')
     def test_polystrata_projector_plan_matches_discovery_and_explicit_choice(self):
         import ctypes
@@ -747,7 +998,7 @@ class ConsoleTests(unittest.TestCase):
             chosen(projector)
             # Windows enumeration must include hidden files just like static inspection.
             gguf(root/'model.gguf',meta={'general.architecture':'qwen35moe'})
-            gguf(projector)
+            gguf(projector,meta={'general.architecture':'clip'})
             (root/'strata-vision.exe').write_bytes(b'fixture')
             health_params={k:params[k] for k in ('Backend','Model','Vision','VisionWorker')}
             attrs=ctypes.windll.kernel32.GetFileAttributesW(str(projector))
@@ -756,7 +1007,7 @@ class ConsoleTests(unittest.TestCase):
             try:
                 self.assertTrue(model_health.Inspection(health_params,root).run()['can_start'])
                 chosen(projector)
-                visible=root/'visible-mmproj.gguf';gguf(visible)
+                visible=root/'visible-mmproj.gguf';gguf(visible,meta={'general.architecture':'clip'})
                 try:
                     self.assertFalse(model_health.Inspection(health_params,root).run()['can_start'])
                     with self.assertRaisesRegex(ValueError,'no unique adjacent projector'):
@@ -782,6 +1033,120 @@ class ConsoleTests(unittest.TestCase):
             wrong=root/'projector.txt';wrong.touch()
             with self.assertRaisesRegex(ValueError,'Mmproj must be'):
                 plan(Mmproj=str(wrong))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows canonical launcher')
+    def test_polystrata_hip_worker_detection_vendor_guards_and_rocm_env(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        frontend = root / 'frontend/serve'; frontend.mkdir(parents=True)
+        tokenizer = root / 'tokenizer'; tokenizer.mkdir()
+        hip_dir = root / 'hip_worker'; (hip_dir / 'rocm/bin').mkdir(parents=True)
+        cuda_dir = root / 'cuda_worker'; cuda_dir.mkdir(parents=True)
+        for path in (hip_dir / 'strata-poly.exe', hip_dir / 'rocm/bin/amdhip64_7.dll',
+                     cuda_dir / 'strata-poly.exe', cuda_dir / 'cublas64_12.dll',
+                     root / 'model.gguf', frontend / 'server.py', frontend / 'kvmem.py',
+                     *(tokenizer / name for name in ('vocab.json', 'merges.txt', 'tokenizer.json', 'token_type.json', 'chat_template.jinja'))):
+            path.touch()
+        base = dict(Backend='polystrata', Model=str(root / 'model.gguf'),
+                    Tokenizer=str(tokenizer), PolystrataSource=str(frontend.parent), Python=sys.executable)
+        # HIP worker rejects NVIDIA GPU UUID; CUDA worker rejects AMD HIP UUID.
+        with patch.object(self.controller, 'worker_capabilities', return_value={'block_tokens': {'supported': [32, 64]}}):
+            with self.assertRaisesRegex(ValueError, 'AMD HIP build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(hip_dir / 'strata-poly.exe'), Gpu='GPU-12345678')})
+            with self.assertRaisesRegex(ValueError, 'NVIDIA CUDA build'):
+                self.controller.plan({'schema_version': 1, 'parameters': dict(
+                    base, Worker=str(cuda_dir / 'strata-poly.exe'), Gpu='GPU-0123456789abcdef0123456789abcdef')})
+        # Direct Windows launcher dry-run with HIP ordinal emits --backend hip and bundles ROCm env.
+        ps = str(Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe')
+        run = subprocess.run([
+            ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+            '-Backend', 'polystrata', '-DryRun',
+            '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+            '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+            '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+        ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+           creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        plan = json.loads(run.stdout[run.stdout.find('{'):])
+        self.assertEqual(plan['gpu_backend'], 'hip')
+        self.assertIn('--backend', plan['argv'])
+        self.assertEqual(plan['argv'][plan['argv'].index('--backend') + 1], 'hip')
+        self.assertEqual(plan['argv'][plan['argv'].index('--gpu') + 1], '0')
+        rocm_expected = str((hip_dir / 'rocm').resolve())
+        self.assertEqual(plan['environment']['ROCM_PATH'], rocm_expected)
+        self.assertEqual(plan['environment']['HIP_PATH'], rocm_expected)
+        self.assertTrue(plan['environment']['PATH'].startswith(str((hip_dir / 'rocm/bin').resolve())))
+        self.assertNotIn('CUDA_DEVICE_ORDER', plan['environment'])
+        # Dual-vision HIP layout selects strata-vision-hip.exe on GPU and strata-vision.exe on CPU,
+        # and HIP-only vision layout succeeds without strata-vision.exe.
+        mmproj = root / 'mmproj.gguf'; mmproj.touch()
+        hip_vision = hip_dir / 'strata-vision-hip.exe'; hip_vision.touch()
+        cpu_vision = hip_dir / 'strata-vision.exe'
+        for create_cpu, residency, expected_vision in (
+            (False, 'resident', hip_vision),
+            (True, 'resident', hip_vision),
+            (True, 'cpu', cpu_vision),
+        ):
+            if create_cpu:
+                cpu_vision.touch()
+            vrun = subprocess.run([
+                ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-File', str(Path(__file__).resolve().parents[1] / 'scripts/windows/start-backend.ps1'),
+                '-Backend', 'polystrata', '-DryRun',
+                '-Worker', str(hip_dir / 'strata-poly.exe'), '-Model', str(root / 'model.gguf'),
+                '-Mmproj', str(mmproj), '-Vision', '-VisionResidency', residency,
+                '-Tokenizer', str(tokenizer), '-PolystrataSource', str(frontend.parent),
+                '-Python', sys.executable, '-Gpu', '0', '-KvType', 'q8_0',
+            ], capture_output=True, text=True, encoding='utf-8', timeout=45,
+               creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(vrun.returncode, 0, vrun.stdout + vrun.stderr)
+            vplan = json.loads(vrun.stdout[vrun.stdout.find('{'):])
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-worker') + 1], str(expected_vision.resolve()))
+            self.assertEqual(vplan['argv'][vplan['argv'].index('--vision-device') + 1], 'cpu' if residency == 'cpu' else 'gpu')
+
+    def test_polystrata_rocm_path_reaches_capability_probe(self):
+        import subprocess
+        root = Path(self.tmp.name)
+        worker = root / 'strata-poly.exe'; worker.write_bytes(b'fixture')
+        rocm = root / 'custom-rocm'; (rocm / 'bin').mkdir(parents=True)
+        model = root / 'inkling.gguf'; model.write_bytes(b'fixture')
+        fake_caps = {'path': str(worker), 'executable_sha256': 'a' * 64,
+                     'inkling2_vision': True, 'model_kv_formats': {'inkling2_loop': ['f16', 'q8_0']}}
+        backends = list(dict.fromkeys([*self.controller.backends, 'polystrata']))
+        with patch.object(self.controller, 'backends', backends):
+            with patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                self.controller.selected_worker_capabilities({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'RecallStrategy': 'legacy'},
+                })
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+            report = {'schema_version': 1, 'status': 'ready', 'can_start': True,
+                      'model': {'architecture': 'inkling2_loop', 'kv_types': ['f16', 'fp8', 'q8_0']},
+                      'features': {'vision': 'external'}, 'checks': []}
+            with patch.object(console.subprocess, 'run',
+                              return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))), \
+                 patch.object(self.controller, 'worker_capabilities', return_value=fake_caps) as probe:
+                result = self.controller.inspect_model({
+                    'schema_version': 1,
+                    'parameters': {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                                   'RocmPath': str(rocm), 'KvType': 'q8_0'},
+                })
+            self.assertTrue(result['can_start'])
+            probe.assert_called_once_with(str(worker), 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        # probe_worker prepends ROCM_PATH/bin to PATH for source-built HIP workers.
+        from launcher import worker as worker_mod
+        seen_env = {}
+        def fake_run(cmd, **kwargs):
+            seen_env.update(kwargs['env'])
+            payload = {'schema_version': 1, 'backend': 'polystrata', 'query_scoring_revision': 2,
+                       'independent_graph_lrfu': True, 'signed_lrfu_hits': True}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr='')
+        with patch.object(worker_mod.subprocess, 'run', side_effect=fake_run):
+            worker_mod.probe_worker(worker, 'polystrata', {'ROCM_PATH': str(rocm), 'HIP_PATH': str(rocm)})
+        self.assertTrue(seen_env['PATH'].startswith(str(rocm / 'bin')))
 
     def test_scan_filters_backend_auxiliary_and_split_files_without_loading(self):
         folder = Path(self.tmp.name)
@@ -1051,9 +1416,12 @@ class ConsoleTests(unittest.TestCase):
         try:
             code, body = request('/api/launcher/info')
             self.assertEqual(code, 200)
-            token = json.loads(body)['token']
+            info_json = json.loads(body)
+            self.assertEqual(info_json['file_browser_version'], 1)
+            token = info_json['token']
             headers = {'Content-Type': 'application/json', 'X-KVMem-Token': token, 'Origin': origin}
             self.assertEqual(request('/api/launcher/save', headers, self.config)[0], 200)
+            self.assertEqual(request('/api/launcher/browse-fs', headers, {'backend': 'llamacpp', 'mode': 'model', 'path': str(Path(self.tmp.name))})[0], 200)
             for bad in [dict(headers, Origin='https://attacker.invalid'), dict(headers, Host='attacker.invalid'),
                         dict(headers, **{'X-KVMem-Token': 'wrong'}),
                         dict(headers, **{'Sec-Fetch-Site': 'cross-site'})]:

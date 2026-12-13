@@ -176,32 +176,36 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
   assert.ok((await page.locator('[data-default-worker]').textContent()).includes(process.env.TEST_NINFER_WORKER));
  }
  // Browser-level picker contract: cancellation, path fill, recent reuse, no upload.
- const picked='C:/models/selected model.ninfer';let pickerRequests=0;
- await page.route('**/api/launcher/browse-model',async route=>{
-  const body=route.request().postDataJSON();assert.equal(body.backend,'ninfer');
+ const picked='C:/models/selected model.ninfer';
+ const fsModelListing={path:'C:/models',parent:'C:/',can_select_folder:true,roots:[{path:'C:/',label:'C:\\'}],shortcuts:[],extensions:['.ninfer'],show_all:false,truncated:false,entries:[{name:'selected model.ninfer',path:picked,kind:'file',bytes:1024,matches:true}]};
+ await page.route('**/api/launcher/browse-fs',async route=>{
+  const body=route.request().postDataJSON();assert.equal(body.backend,'ninfer');assert.equal(body.mode,'model');
   assert.ok(!Object.hasOwn(body,'file'),'never upload model contents');
-  pickerRequests++;await route.fulfill({json:{path:pickerRequests===1?null:picked}});
+  await route.fulfill({json:fsModelListing});
  });
  await page.locator('[data-param=Model]').fill('C:/models/original.ninfer');
  await page.locator('[data-browse-model]').click();
+ await page.locator('[data-fs-dialog] .l-fs-row.is-file').waitFor();
+ await page.locator('[data-fs-dialog] .l-fs-footer button:not([data-fs-confirm])').click();
  await page.waitForFunction(()=>document.querySelector('[data-launch-message]').textContent.includes('已取消'));
  assert.equal(await page.locator('[data-param=Model]').inputValue(),'C:/models/original.ninfer');
  await page.locator('[data-browse-model]').click();
+ await page.locator('[data-fs-dialog] .l-fs-row.is-file').click();
+ await page.locator('[data-fs-dialog] [data-fs-confirm]').click();
  await page.waitForFunction(()=>document.querySelector('[data-param=Model]').value.includes('selected model'));
  await page.locator('[data-param=Model]').fill('');
  await page.locator('[data-recent-model]').selectOption(picked);
  assert.equal(await page.locator('[data-param=Model]').inputValue(),picked);
  await page.reload();await page.locator('[data-browse-model]').waitFor();
  assert.equal(await page.locator('[data-recent-model] option').count(),2);
- await page.unroute('**/api/launcher/browse-model');
+ await page.unroute('**/api/launcher/browse-fs');
  const chooserPage=await browser.newPage();
  try{
   const chooserErrors=[];chooserPage.on('pageerror',error=>chooserErrors.push(error.message));
-  let chooserStatus={state:'stopped'},releasePicker;
+  let chooserStatus={state:'stopped'};
   await chooserPage.route('**/api/launcher/status',route=>route.fulfill({json:chooserStatus}));
-  await chooserPage.route('**/api/launcher/browse-model',async route=>{
-   await new Promise(resolve=>{releasePicker=resolve;});
-   await route.fulfill({json:{path:picked}});
+  await chooserPage.route('**/api/launcher/browse-fs',async route=>{
+   await route.fulfill({json:fsModelListing});
   });
   const model='C:/models/active.ninfer';
   await chooserPage.addInitScript(model=>{
@@ -218,11 +222,12 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
   assert.equal(await chooserPage.locator('[data-param=EmbeddingPlacement]').inputValue(),'ram');
   assert.deepEqual(JSON.parse(await chooserPage.locator('[data-native]').inputValue()),['--cuda-graph-allowance-mib','16']);
   await browse.click();
-  await until(()=>releasePicker);
+  await chooserPage.locator('[data-fs-dialog] .l-fs-row.is-file').waitFor();
   chooserStatus={state:'ready',instance:'picker-lock',active_config:{parameters:{Backend:'ninfer',Model:model,Prefill:4096}}};
   await chooserPage.locator('[data-running-config]').waitFor();
   assert.equal(await browse.isDisabled(),true);
-  releasePicker();
+  await chooserPage.locator('[data-fs-dialog] .l-fs-row.is-file').click();
+  await chooserPage.locator('[data-fs-dialog] [data-fs-confirm]').click();
   await chooserPage.getByText('已加入该引擎的最近选择列表。',{exact:true}).waitFor();
   assert.equal(await browse.isDisabled(),true);
   assert.equal(await chooserPage.locator('[data-param=Model]').inputValue(),model);
@@ -292,8 +297,9 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=QueryScorer]').inputValue(),'page-softmax');
  assert.equal(await page.locator('[data-param=GraphAlpha]').inputValue(),'0.2');
  assert.equal(await page.locator('[data-param=Lrfu]').isChecked(),false);
- const expected={Context:262144,Budget:49152,Reserve:4096,HostMiB:12288,Prefill:256,MaxTokens:0,SinkTokens:12288,RecentTokens:1024,KvType:'int8',Concurrency:1,RetainedSessions:1,DraftTokens:3,SpeculativeMode:'mtp',DraftPolicy:'adaptive',NgramDrafts:0,NgramMinMatch:12,VisionResidency:'cpu',VisionTokens:1024,ThinkingBudget:0,DeviceProfile:'auto',ReasoningEffort:'xhigh'};
+ const expected={Context:262144,Budget:49152,Reserve:4096,HostMiB:12288,Prefill:256,MaxTokens:0,KvType:'int8',Concurrency:1,RetainedSessions:1,DraftTokens:3,SpeculativeMode:'mtp',DraftPolicy:'adaptive',NgramDrafts:0,NgramMinMatch:12,VisionResidency:'cpu',VisionTokens:1024,ThinkingBudget:0,DeviceProfile:'auto',ReasoningEffort:'xhigh'};
  for(const [key,value] of Object.entries(expected))assert.equal(await page.locator('[data-param='+key+']').inputValue(),String(value),key);
+ for(const key of ['SinkTokens','RecentTokens'])assert.equal(await page.locator('[data-param='+key+']').inputValue(),'',key+' auto');
  for(const key of ['Vision','FastPrefill'])assert.equal(await page.locator('[data-param='+key+']').isChecked(),true,key);
  assert.equal(await page.locator('[data-param=PreserveThinking]').inputValue(),'true');
  assert.equal(await page.locator('[data-output-mode]').inputValue(),'unlimited');
@@ -304,6 +310,7 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  await page.waitForFunction(()=>document.querySelector('[data-draft-state]').textContent.includes('已自动保存'));
  const releaseDraft=await page.evaluate(()=>JSON.parse(localStorage.getItem('kvmem-launch-draft-v2')).parameters);
  for(const [key,value] of Object.entries(expected))assert.equal(releaseDraft[key],value,'persisted '+key);
+ for(const key of ['SinkTokens','RecentTokens'])assert.equal(key in releaseDraft,false,'auto '+key+' omitted');
  await page.locator('[data-preset-undo]').click();
  assert.equal(await page.locator('[data-param=Model]').inputValue(),'C:/models/my-existing-model.ninfer');
  assert.ok(mutations.every(url=>['/api/launcher/inspect-model','/api/launcher/worker-capabilities'].includes(new URL(url).pathname)),
@@ -459,6 +466,40 @@ async function api(action,data){const response=await fetch(base+'/api/launcher/'
  assert.equal(await page.locator('[data-param=ApiKey]').inputValue(),generatedKey);
  await page.locator('[data-dialog=error] [data-dialog-close]').click();
  console.log('PASS: PolyStrata generated key, LAN start, masking, failed-preflight retry and no secret persistence');
+ await page.getByRole('tab',{name:'硬件与加速',exact:true}).click();
+ const polySpec=page.locator('[data-param=SpeculativeMode]');
+ assert.equal(await polySpec.locator('option[value=dmtp]').count(),1,'PolyStrata exposes Qwen4 DMTP');
+ assert.equal(await polySpec.locator('option[value=dmtp]').isDisabled(),false);
+ assert.equal(await page.locator('[data-param=DmtpDir]').isVisible(),false,'DmtpDir stays hidden before DMTP is selected');
+ await polySpec.selectOption('dmtp');
+ assert.equal(await page.locator('[data-param=DraftTokens]').inputValue(),'7');
+ assert.equal(await page.locator('[data-param=DraftPolicy]').inputValue(),'adaptive');
+ assert.equal(await page.locator('[data-param=DmtpDir]').isVisible(),true);
+ assert.equal(await page.locator('[data-param=DmtpDir]').inputValue(),'auto');
+ assert.equal(await page.locator('[data-param=DmtpWeights]').isVisible(),true);
+ assert.equal(await page.locator('[data-param=DraftScreen]').isVisible(),true);
+ assert.equal(await page.locator('[data-param=Leviathan]').isVisible(),true);
+ await page.locator('[data-param=DmtpWeights]').selectOption('q8');
+ await page.locator('[data-param=DraftScreen]').check();
+ await page.locator('[data-param=Leviathan]').check();
+ await page.locator('[data-action=start]').click();
+ await page.locator('[data-dialog=error]').waitFor();
+ const dmtpReq=launchRequests.at(-1).parameters;
+ assert.equal(dmtpReq.SpeculativeMode,'dmtp');
+ assert.equal(dmtpReq.DraftTokens,7);
+ assert.equal(dmtpReq.DraftPolicy,'adaptive');
+ assert.equal(dmtpReq.DmtpDir,'auto');
+ assert.equal(dmtpReq.DmtpWeights,'q8');
+ assert.equal(dmtpReq.DraftScreen,true);
+ assert.equal(dmtpReq.Leviathan,true);
+ await page.locator('[data-dialog=error] [data-dialog-close]').click();
+ await polySpec.selectOption('mtp');
+ assert.equal(await page.locator('[data-param=DraftTokens]').inputValue(),'3','switching DMTP to MTP clamps draft length to 3');
+ assert.equal(await page.locator('[data-param=DmtpDir]').isVisible(),false);
+ assert.equal(await page.locator('[data-param=DraftScreen]').isVisible(),true);
+ await polySpec.selectOption('none');
+ assert.equal(await page.locator('[data-param=DraftScreen]').isVisible(),false);
+ console.log('PASS: PolyStrata DMTP controls, defaults, payload submission and mode-switch cleanup');
  await page.unroute('**/api/launcher/start');await page.unroute('**/api/launcher/status');
  await page.unroute('**/api/launcher/info',lifecycleInfo);
  await page.unroute('**/api/launcher/inspect-model',lifecycleInspection);

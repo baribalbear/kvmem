@@ -27,6 +27,7 @@ class WrapperTest(unittest.TestCase):
             env.pop("STRATA_API_KEY", None)
             env.pop("STRATA_FATTN", None)
             env.pop("STRATA_FDEC", None)
+            env.pop("STRATA_POLY_MIRROR", None)
             def run(extra):
                 return subprocess.run(command+extra, capture_output=True, text=True, env=env,
                                       creationflags=0x08000000 if os.name == "nt" else 0)
@@ -34,6 +35,7 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(valid.returncode, 0, valid.stderr)
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FATTN'], '1')
             self.assertEqual(json.loads(valid.stdout)['env']['STRATA_FDEC'], '1')
+            self.assertEqual(json.loads(valid.stdout)['env']['STRATA_POLY_MIRROR'], '0')
             native_args = json.loads(valid.stdout)['args']
             self.assertNotIn('--kvmem-cache-min-tokens',native_args)
             for minimum in ('0','4095','4096','4097','2147483647'):
@@ -55,13 +57,15 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(joined.returncode, 0, joined.stderr)
                 self.assertIn(option, json.loads(joined.stdout)['args'])
                 self.assertNotIn('--ram-experts-mib', json.loads(joined.stdout)['args'])
-            env.update(STRATA_FATTN='0', STRATA_FDEC='0')
+            env.update(STRATA_FATTN='0', STRATA_FDEC='0', STRATA_POLY_MIRROR='1')
             disabled = run([])
             self.assertEqual(disabled.returncode, 0, disabled.stderr)
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FATTN'], '0')
             self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_FDEC'], '0')
+            self.assertEqual(json.loads(disabled.stdout)['env']['STRATA_POLY_MIRROR'], '1')
             env.pop('STRATA_FATTN')
             env.pop('STRATA_FDEC')
+            env.pop('STRATA_POLY_MIRROR')
             for scorer in ('page-softmax', 'meanq-cosine'):
                 for alpha in ('0', '0.2'):
                     for history in ('--lrfu', '--no-lrfu'):
@@ -81,16 +85,17 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(configured.returncode,0,configured.stderr)
                 argv=json.loads(configured.stdout)['args']
                 self.assertEqual(argv[argv.index('--kvmem-block-tokens')+1],str(size))
-            for invalid in (['--kvmem-block-tokens','16'],['--kvmem-block-tokens','32','--budget','96'],
+            for invalid in (['--kvmem-block-tokens','16'],['--kvmem-block-tokens','32','--budget','32'],
+                            ['--kvmem-block-tokens','64','--budget','64'],
                             ['--kvmem-block-tokens','64','--reserve','32'],
-                            ['--kvmem-block-tokens','32','--recent','16'],
+                            ['--kvmem-block-tokens','32','--budget','128','--sink','96','--recent','64'],
                             ['--','--kvmem-block-tokens','32']):
                 self.assertEqual(run(invalid).returncode,2,invalid)
             rounded = run(['--budget','10001','--reserve','1001','--prefill','999','--sink','101','--recent','101'])
             self.assertEqual(rounded.returncode,0,rounded.stderr)
             plan = json.loads(rounded.stdout)
             expected = {'--kvmem-block-tokens':'32','--kvmem-budget':'9984','--kvmem-gen-reserve':'992',
-                        '--prompt-batch':'992','--kvmem-sink-tokens':'96','--kvmem-recent-tokens':'96'}
+                        '--prompt-batch':'992','--kvmem-sink-tokens':'128','--kvmem-recent-tokens':'128'}
             for flag, value in expected.items():
                 self.assertEqual(plan['args'][plan['args'].index(flag)+1],value)
             self.assertEqual(len(plan['token_adjustments']),5)
@@ -107,7 +112,7 @@ class WrapperTest(unittest.TestCase):
                 self.assertEqual(launched.returncode,0,launched.stderr)
                 shared = json.loads(launched.stdout[launched.stdout.index('{'):])
                 self.assertEqual(shared['token_settings']['block_tokens'],32)
-                self.assertEqual(shared['token_settings']['effective'],dict(Budget=9984,Reserve=992,Prefill=992,SinkTokens=96,RecentTokens=96,Context=262144))
+                self.assertEqual(shared['token_settings']['effective'],dict(Budget=9984,Reserve=992,Prefill=992,SinkTokens=128,RecentTokens=128,Context=262144))
                 self.assertEqual(len(shared['token_settings']['adjustments']),5)
                 for flag,value in expected.items():
                     self.assertEqual(shared['native_argv'][shared['native_argv'].index(flag)+1],value)
@@ -119,6 +124,15 @@ class WrapperTest(unittest.TestCase):
             self.assertEqual(boundary.returncode,0,boundary.stderr)
             cfg = json.loads(valid.stdout)
             self.assertEqual(cfg['args'][cfg['args'].index('--kvmem-block-tokens')+1],'32')
+            self.assertIn('--kvmem-sample-thinking', cfg['args'])
+            self.assertNotIn('--no-kvmem-sample-thinking', cfg['args'])
+            self.assertTrue(cfg['reasoning_close_retry'])
+            no_sample_retry = run(["--no-sample-thinking", "--no-reasoning-close-retry"])
+            self.assertEqual(no_sample_retry.returncode, 0, no_sample_retry.stderr)
+            nsr_cfg = json.loads(no_sample_retry.stdout)
+            self.assertIn('--no-kvmem-sample-thinking', nsr_cfg['args'])
+            self.assertNotIn('--kvmem-sample-thinking', nsr_cfg['args'])
+            self.assertFalse(nsr_cfg['reasoning_close_retry'])
             self.assertEqual(cfg["args"][1], str(root/"model with spaces.gguf"))
             self.assertEqual(cfg["gpu"], 0)
             self.assertEqual(cfg["env"]["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
@@ -131,9 +145,12 @@ class WrapperTest(unittest.TestCase):
             self.assertTrue(thinking_cfg["preserve_thinking"])
             self.assertNotIn("--thinking-budget",thinking_cfg["args"])
             self.assertEqual(json.loads(run(["--thinking-mode","off"]).stdout)["reasoning_effort"],"none")
+            self.assertEqual(json.loads(run(["--thinking-mode","on"]).stdout)["reasoning_effort"],"medium")
+            self.assertEqual(json.loads(run(["--reasoning-effort","xhigh"]).stdout)["reasoning_effort"],"high")
+            self.assertEqual(json.loads(run(["--reasoning-effort","minimal"]).stdout)["reasoning_effort"],"low")
             for bad in (["--thinking-mode","on","--reasoning-effort","none"],
                         ["--thinking-mode","off","--reasoning-effort","high"],
-                        ["--thinking-budget","-1"],["--reasoning-effort","xhigh"]):
+                        ["--thinking-budget","-1"],["--reasoning-effort","invalid"]):
                 self.assertEqual(run(bad).returncode,2)
             self.assertIn("--kvmem-history-reuse", cfg["args"])
             reuse = run(["--history-reuse"])
@@ -179,8 +196,8 @@ class WrapperTest(unittest.TestCase):
             unlimited = run(["--max-tokens","0"])
             self.assertEqual(unlimited.returncode,0,unlimited.stderr)
             self.assertIsNone(json.loads(unlimited.stdout)["kvmem_default_max_tokens"])
-            for extra in (["--budget","0"], ["--budget","127"], ["--reserve","31"], ["--context","2147483648"],
-                          ["--prefill","0"], ["--max-tokens","-1"], ["--recent","0"], ["--sink","4096"],
+            for extra in (["--budget","0"], ["--budget","63"], ["--reserve","31"], ["--context","2147483648"],
+                          ["--prefill","0"], ["--max-tokens","-1"], ["--recent","-1"], ["--recent","4096"], ["--sink","4096"],
                           ["--host-mib","0"], ["--port","65536"], ["--lrfu-lambda","nan"], ["--lrfu-top-frac","0"],
                           ["--host","0.0.0.0"], ["--gpu","GPU-a,GPU-b"], ["--concurrency","9"],
                           ["--gpu","GPU-a,GPU-a","--concurrency","2"], ["--concurrency","9"],
@@ -201,6 +218,63 @@ class WrapperTest(unittest.TestCase):
             # Incomplete exports must not fall back to another model's template.
             (tokenizer/"chat_template.jinja").unlink()
             self.assertEqual(run([]).returncode, 2)
+
+    def test_dmtp_admission_and_auto_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="polystrata dmtp ") as directory:
+            root = Path(directory)
+            source = root / "source"
+            (source / "serve").mkdir(parents=True)
+            tokenizer = root / "tokenizer"
+            tokenizer.mkdir()
+            for path in (root/"worker.exe", root/"model.gguf", root/"mtp.gguf",
+                         source/"serve/server.py", source/"serve/kvmem.py",
+                         *(tokenizer/name for name in ("vocab.json","merges.txt","tokenizer.json","token_type.json","chat_template.jinja"))):
+                path.touch()
+            dmtp_dir = root / "dmtp"
+            dmtp_dir.mkdir()
+            (dmtp_dir / "config.json").write_text(json.dumps({"block_size": 8, "hidden_size": 2048, "tap_layers": [3, 19, 39]}), encoding="utf-8")
+            (dmtp_dir / "model.safetensors").write_bytes(b"{}")
+            command = [sys.executable, str(Path(__file__).with_name("server.py")), "--dry-run",
+                       "--source", str(source), "--worker", str(root/"worker.exe"), "--model", str(root/"model.gguf"),
+                       "--tokenizer", str(tokenizer), "--gpu", "GPU-12345678", "--context", "16384", "--budget", "4096", "--reserve", "8192"]
+            env = dict(os.environ)
+            env.pop("STRATA_API_KEY", None)
+            def run(extra):
+                return subprocess.run(command + extra, capture_output=True, text=True, env=env,
+                                      creationflags=0x08000000 if os.name == "nt" else 0)
+            # Explicit DMTP dir allows up to 7 drafts (window=8), composable with external MTP GGUF, draft-screen, leviathan.
+            ok = run(["--dmtp-dir", str(dmtp_dir), "--draft-model", str(root/"mtp.gguf"),
+                      "--dmtp-weights", "nvfp4", "--draft-screen", "--leviathan"])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            cfg = json.loads(ok.stdout)
+            self.assertTrue(cfg["kvmem_dmtp"])
+            self.assertEqual(cfg["kvmem_mtp_drafts_max"], 7)
+            argv = cfg["args"]
+            self.assertEqual(argv[argv.index("--window") + 1], "8")
+            self.assertIn("--kvmem-mtp", argv)
+            self.assertEqual(argv[argv.index("--dmtp") + 1], str(dmtp_dir.resolve()))
+            self.assertEqual(argv[argv.index("--dmtp-weights") + 1], "nvfp4")
+            self.assertEqual(argv[argv.index("--draft-model") + 1], str((root/"mtp.gguf").resolve()))
+            self.assertIn("--draft-screen", argv)
+            self.assertIn("--leviathan", argv)
+            # DMTP auto-detection finds adjacent dmtp/ directory.
+            auto_hit = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_hit.returncode, 0, auto_hit.stderr)
+            self.assertTrue(json.loads(auto_hit.stdout)["kvmem_dmtp"])
+            # DMTP is solo-only and refuses concurrency > 1 or reserved raw --dmtp override.
+            self.assertEqual(run(["--dmtp-dir", str(dmtp_dir), "--concurrency", "2"]).returncode, 2)
+            self.assertEqual(run(["--", "--dmtp", str(dmtp_dir)]).returncode, 2)
+            self.assertEqual(run(["--", f"--dmtp={dmtp_dir}"]).returncode, 2)
+            self.assertEqual(run(["--mtp-drafts", "4"]).returncode, 2)
+            # When adjacent DMTP dir is removed, --dmtp-dir auto gracefully falls back to MTP-3.
+            (dmtp_dir / "model.safetensors").unlink()
+            auto_miss = run(["--dmtp-dir", "auto"])
+            self.assertEqual(auto_miss.returncode, 0, auto_miss.stderr)
+            miss_cfg = json.loads(auto_miss.stdout)
+            self.assertFalse(miss_cfg["kvmem_dmtp"])
+            self.assertEqual(miss_cfg["kvmem_mtp_drafts_max"], 3)
+            self.assertEqual(miss_cfg["args"][miss_cfg["args"].index("--window") + 1], "4")
+            self.assertIn("KVMEM_DMTP fallback=mtp", auto_miss.stderr)
 
 
 if __name__ == "__main__":
