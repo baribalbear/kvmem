@@ -13,7 +13,7 @@ on:
     inputs:
       cuda:
         description: CUDA Toolkit version
-        default: '13.4.3'
+        default: '13.5.1'
       archs:
         description: CMAKE_CUDA_ARCHITECTURES (default 120a, RTX 50 series; also 70, 75, 80, 86, 89)
         default: '120a'
@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CUDA_VERSION: ${{ inputs.cuda || '13.4.3' }}
+  CUDA_VERSION: ${{ inputs.cuda || '13.5.1' }}
   CUDA_ARCHS: ${{ inputs.archs || '120a' }}
   VISION_CPU_ISA: ${{ inputs.vision_cpu_isa || 'avx512' }}
   # CUDA 13 installer packages, as in NInfer's native release (CUDA 12 has no crt/nvvm entries).
