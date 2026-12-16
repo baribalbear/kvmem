@@ -19,6 +19,33 @@ from launcher.recall import LAYERWISE_RESOURCES, recall_args, require_recall_fea
 from launcher.worker import probe_worker
 
 
+def batch_optimization_env(args, model_arch, *, windows):
+    """Resolve worker-only defaults once per launch, after GGUF and draft selection."""
+    overrides = {key: os.environ[key] for key in (
+        "KVMEM_ASYNC_CAPTURE", "KVMEM_POLY_DIRECT_SLOTS", "KVMEM_POLY_COMPACT_STEP",
+        "KVMEM_POLY_RETAIN_VIEW", "KVMEM_POLY_QWEN4_FAST_BATCH",
+    ) if key in os.environ}
+    if (args.concurrency < 2 or model_arch != "qwen4exp" or args.backend != "cuda"
+            or args.kv_type != "q8_0" or args.disk_mib or args.recall_strategy != "legacy"
+            or args.draft_model or overrides.get("KVMEM_ASYNC_CAPTURE", "1") != "1"):
+        return overrides
+
+    defaults = {"KVMEM_ASYNC_CAPTURE": "1"}
+    if windows:
+        defaults["KVMEM_POLY_QWEN4_FAST_BATCH"] = "1"
+    # With single-writer MTP configured, only the Windows fast batch path can
+    # replay ordinary multi-slot steps after compaction.
+    if not args.mtp_drafts or (windows and overrides.get("KVMEM_POLY_QWEN4_FAST_BATCH", "1") == "1"):
+        defaults["KVMEM_POLY_COMPACT_STEP"] = "1"
+    if args.history_reuse and args.retained_sessions > 1:
+        # Retained checkpoints can use direct state staging even with MTP.
+        # Native code checks exact KV identity before reusing a resident view.
+        defaults["KVMEM_POLY_RETAIN_VIEW"] = "1"
+        if not args.mtp_drafts:
+            defaults["KVMEM_POLY_DIRECT_SLOTS"] = "1"
+    return {**defaults, **overrides}
+
+
 def default_vision_elastic_mib(mmproj: Path, vision_tokens: int) -> int:
     """Compute a safe default elastic VRAM reservation (MiB) for GPU on-demand vision.
 
@@ -137,6 +164,8 @@ def main():
     parser.add_argument("--sink", type=keep_tokens_arg)
     parser.add_argument("--recent", type=keep_tokens_arg)
     parser.add_argument("--recall-strategy", choices=("legacy", "layerwise"), default="legacy")
+    parser.add_argument("--layerwise-sample-thinking", action=argparse.BooleanOptionalAction, default=None,
+                        help="include accepted thinking tokens in Layerwise output attention sampling")
     parser.add_argument("--layerwise-mtp-history", choices=("upstream-global", "first-layer"))
     parser.add_argument("--draft-method", choices=("none", "mtp", "dmtp", "guess"))
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
@@ -257,11 +286,22 @@ def main():
         Vision=bool(args.vision_worker), VisionResidency=vision_residency)
     if args.draft_model: recall_parameters['DraftModel'] = str(args.draft_model)
     if args.layerwise_mtp_history: recall_parameters['LayerwiseMtpHistory'] = args.layerwise_mtp_history
+    if args.layerwise_sample_thinking is not None:
+        recall_parameters['LayerwiseSampleThinking'] = args.layerwise_sample_thinking
     for key, (flag, default) in LAYERWISE_RESOURCES.items():
         value = getattr(args, flag.removeprefix('--kvmem-').replace('-', '_'))
         if value is not None: recall_parameters[key] = value
     try: validate_recall(recall_parameters)
     except ValueError as error: parser.error(str(error))
+    # A preview translates the generic strategy contract even for packages
+    # that have not been installed yet. Gate this native profile at launch.
+    if args.recall_strategy == 'layerwise' and not args.dry_run:
+        if args.backend != 'cuda' or args.concurrency != 1 or args.vision_worker or draft_method != 'none':
+            parser.error('PolyStrata Layerwise requires one CUDA GPU, text, concurrency 1 and no draft')
+        if args.disk_mib or args.disk_path or recall_parameters.get('LayerwiseActivationDiskMiB'):
+            parser.error('PolyStrata Layerwise supports RAM history only')
+        if args.kv_type not in ('f16', 'q8_0') or args.reserve < 3 * args.kvmem_block_tokens:
+            parser.error('PolyStrata Layerwise requires F16 or Q8_0 KV and at least three reserve pages')
     if args.thinking_budget is not None and not 0 <= args.thinking_budget <= 2147483647:
         parser.error("thinking budget must be a nonnegative integer")
     if (args.thinking_mode == "off" and args.reasoning_effort not in (None, "none")) or \
@@ -407,7 +447,7 @@ def main():
             else:
                 filtered.append(worker_args[index]); index += 1
         worker_args = filtered + recall_args(recall_parameters)
-        if any(re.match(r'^--(?:kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
+        if any(re.match(r'^--(?:(?:no-)?kvmem(?:$|-)|mtp|no-draft|draft-model|window|batch)', option) for option in extra):
             parser.error('Use named layerwise settings; worker arguments cannot override the recall or draft owner')
         if not args.dry_run:
             try:
@@ -560,6 +600,7 @@ def main():
                 "STRATA_POLY_MIRROR": os.environ.get("STRATA_POLY_MIRROR", "0")},
         "warm_start": False, "kvmem_default_max_tokens": args.max_tokens or None,
     }
+    config["env"].update(batch_optimization_env(args, model_arch, windows=os.name == "nt"))
     if args.backend == "cuda":
         config["env"]["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         config["kvmem_monitor_gpu_uuid"] = gpu_uuids[0]
