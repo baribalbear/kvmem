@@ -40,10 +40,83 @@ class PolyStrataPlanTest(unittest.TestCase):
                  memory_mib='20464', vendor='amd')])
         self.inventory.start(); self.addCleanup(self.inventory.stop)
 
+    def test_query_peak_quota(self):
+        from launcher.recall import query_peak_percent
+        base = dict(Backend='polystrata', Model=self.model.name, Gpu='GPU-b3daa19c59249446')
+        self.assertEqual(query_peak_percent(base), 50)
+        self.assertEqual(query_peak_percent(dict(base, RecallStrategy='layerwise')), 0)
+        self.assertEqual(query_peak_percent(dict(base, RecallStrategy='layerwise', LayerwiseQueryScorer='qsa_indexer')), 50)
+        for options in (dict(QueryScorer='meanq-cosine'), dict(ScoreAggregation='max'), dict(Lrfu=True),
+                        dict(RecallStrategy='layerwise', LayerwiseQueryScorer='mean_k')):
+            self.assertEqual(query_peak_percent(dict(base, **options)), 0)
+            with self.assertRaises(ValueError):
+                query_peak_percent(dict(base, QueryPeakPercent=50, **options))
+        for invalid in (-1, 101, True, 25.5, '50'):
+            with self.assertRaises(ValueError):
+                query_peak_percent(dict(base, QueryPeakPercent=invalid))
+        with self.assertRaises(ValueError):
+            query_peak_percent(dict(Backend='ninfer', QueryPeakPercent=50))
+        for percent in (None, 0, 25, 50, 75, 100):
+            parameters = base.copy()
+            if percent is not None:
+                parameters['QueryPeakPercent'] = percent
+            plan = build_plan(dict(schema_version=1, parameters=parameters), self.root, platform='linux')
+            value = 50 if percent is None else percent
+            for source, flag in (('argv', '--query-peak-percent'), ('native_argv', '--kvmem-query-peak-percent')):
+                args = plan[source]
+                self.assertEqual(args.count(flag), 1)
+                self.assertEqual(args[args.index(flag)+1], str(value))
+            self.assertEqual(plan['resolved_scoring']['query_peak_percent'], value)
+
     def plan(self, **settings):
         parameters = dict(Backend='polystrata', Model=str(self.model), Gpu='GPU-b3daa19c59249446')
         parameters.update(settings)
         return build_plan(dict(schema_version=1, parameters=parameters), self.root)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_sealkv_launch_and_incompatible_profiles(self):
+        for fmt in ('sk4v4', 'sk4v2'):
+            settings = dict(Gpu='GPU-00000000-0000-0000-0000-000000000001', KvType=fmt,
+                            RecallStrategy='layerwise', BlockTokens=64, LayerwiseQueryScorer='qsa_indexer',
+                            LayerwisePrefillScorer='indexer_raw', Concurrency=1, SpeculativeMode='none')
+            result = self.plan(**settings)
+            args = result['argv']
+            self.assertEqual(args[args.index('--kv-type') + 1], fmt)
+            self.assertEqual(args[args.index('--backend') + 1], 'cuda')
+            self.assertIn('--kv-whole', result['native_argv'])
+            self.assertIn('--no-graphs', result['native_argv'])
+            for key, value in [('BlockTokens', 32), ('LayerwiseQueryScorer', 'mean_k'),
+                               ('LayerwisePrefillScorer', 'attention'), ('Concurrency', 2),
+                               ('Vision', True), ('RecallStrategy', 'legacy')]:
+                with self.subTest(fmt=fmt, key=key), self.assertRaisesRegex(ValueError, 'SealKV'):
+                    self.plan(**{**settings, key: value})
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_hip_rejects_cuda_only_kv(self):
+        for kv in ('nvfp4', 'q4_0'):
+            with self.subTest(kv=kv), self.assertRaisesRegex(ValueError, 'CUDA SM80'):
+                self.plan(KvType=kv)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
+    def test_draft_vocabulary_and_batch_mtp_limits(self):
+        data = self.source / 'terminal' / 'data'
+        data.mkdir()
+        (data / 'draft_vocab.bin').write_bytes(bytes(4))
+        plan = self.plan(SpeculativeMode='mtp', DraftTokens=3, DraftVocabFile='en-cjk')
+        argv = plan['argv']
+        self.assertEqual(argv[argv.index('--draft-vocab-file')+1], 'en-cjk')
+        self.assertIn(str(data / 'draft_vocab.bin'), plan['native_argv'])
+        self.assertIn(str(data / 'draft_vocab.bin'), render_script(plan, self.root / 'run.lock'))
+        with self.assertRaisesRegex(ValueError, 'CUDA'):
+            self.plan(SpeculativeMode='mtp', DraftTokens=3, Concurrency=2, BatchMtpCap=1)
+
+    def test_history_default_and_overrides(self):
+        for choice, flags in ((None, []), (True, ['--preserve-thinking']), (False, ['--no-preserve-thinking'])):
+            params = dict(Backend='polystrata', Model='model.gguf', Gpu='GPU-b3daa19c59249446')
+            if choice is not None:
+                params['PreserveThinking'] = choice
+            plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+            self.assertEqual([arg for arg in plan['argv'] if arg.endswith('preserve-thinking')], flags)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux PolyStrata launch contracts')
     def test_default_argv_contract(self):
@@ -58,7 +131,6 @@ class PolyStrataPlanTest(unittest.TestCase):
                             ('--budget', '16384'), ('--reserve', '2048'), ('--mtp-drafts', '0'),
                             ('--kv-type', 'q8_0'), ('--thinking-mode', 'on')]:
             self.assertEqual(args.count(flag), 1); self.assertEqual(args[args.index(flag) + 1], value)
-        self.assertIn('--preserve-thinking', args)
         self.assertEqual(args[args.index('--') + 1:], ['--elastic-experts-headroom', '--elastic-headroom-mib',
                                                        'auto', '--elastic-physical-reserve-mib', '512'])
         self.assertEqual(p['environment']['STRATA_API_KEY'], '<redacted>')
@@ -124,6 +196,48 @@ class PolyStrataPlanTest(unittest.TestCase):
         resident = self.plan(Vision=True, VisionResidency='resident')['argv']
         self.assertEqual(resident[resident.index('--vision-worker') + 1], str(vision_hip.resolve()))
         self.assertEqual(resident[resident.index('--vision-device') + 1], 'gpu')
+
+    def test_layerwise_cuda_overlay_and_dmtp(self):
+        vision = self.worker.with_name('strata-vision')
+        vision.write_bytes(b'vision')
+        vision.chmod(0o755)
+        (self.root / 'model-mmproj.gguf').write_bytes(b'projector')
+        params = dict(Backend='polystrata', Model='model.gguf', Vision=True, VisionResidency='overlay',
+                      Gpu='GPU-00000000-0000-0000-0000-000000000001', RecallStrategy='layerwise',
+                      SpeculativeMode='dmtp', DraftTokens=7, DmtpDir='auto', LayerwiseMtpHistory='first-layer')
+        plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+        args = plan['argv']
+        for flag, expected in [('--draft-method', 'dmtp'), ('--dmtp-dir', 'auto'), ('--mtp-drafts', '7'),
+                               ('--vision-worker', str(vision.resolve())), ('--vision-device', 'gpu')]:
+            self.assertEqual(args[args.index(flag)+1], expected)
+        self.assertIn('--vision-elastic', args)
+        self.assertEqual(plan['native_argv'][plan['native_argv'].index('--window')+1], '8')
+
+    def test_layerwise_cuda_argv_keeps_pin_flags_in_frontend(self):
+        params = dict(Backend='polystrata', Model='model.gguf',
+                      Gpu='GPU-00000000-0000-0000-0000-000000000001',
+                      RecallStrategy='layerwise', LayerwiseQueryScorer='qsa_indexer',
+                      LayerwisePrefillScorer='indexer_raw', LayerwiseIndexerHalfLife=4096,
+                      PinEditSteps=20, PinRatio=.125, SpeculativeMode='mtp', DraftTokens=3,
+                      LayerwiseMtpHistory='first-layer', WorkerArgs=['--elastic-experts'])
+        plan = build_plan(dict(schema_version=1, parameters=params), self.root, platform='linux')
+        args = plan['argv']
+        for flag, value in [('--backend','cuda'), ('--gpu',params['Gpu']), ('--draft-method','mtp'),
+                            ('--mtp-drafts','3'), ('--layerwise-mtp-history','first-layer'),
+                            ('--layerwise-query-scorer','qsa_indexer'), ('--pin-edit-steps','20'),
+                            ('--pin-ratio','0.125000')]:
+            self.assertLess(args.index(flag), args.index('--'))
+            self.assertEqual(args[args.index(flag)+1], value)
+        self.assertNotIn('--pin-edit-steps', plan['native_argv'])
+        self.assertIn('--kvmem-layerwise-query-scorer', plan['native_argv'])
+        self.assertIn('--kvmem-mtp', plan['native_argv'])
+        self.assertEqual(plan['native_argv'][plan['native_argv'].index('--window') + 1], '4')
+        self.assertEqual(plan['resolved_scoring']['block_tokens'], 32)
+        self.assertEqual(plan['resolved_scoring']['pin_ratio_ppm'], 125000)
+        self.assertEqual(plan['resolved_scoring']['pin_cap'], 'unlimited')
+        with self.assertRaisesRegex(ValueError, 'CUDA'):
+            build_plan(dict(schema_version=1, parameters=dict(params, Gpu='GPU-b3daa19c59249446')),
+                       self.root, platform='linux')
 
     def test_windows_plan_is_rejected(self):
         with self.assertRaises(ValueError):

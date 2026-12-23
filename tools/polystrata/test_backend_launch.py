@@ -60,6 +60,53 @@ class BackendLaunch(unittest.TestCase):
         self.last_stderr = err.getvalue()
         return json.loads(out.getvalue()) if dry else captured
 
+    def test_query_peak_percent_handoff(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
+                "--draft-method", "none", "--kv-type", "q8_0"]
+        layer = base + ["--recall-strategy", "layerwise"]
+        qsa = layer + ["--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--kvmem-query-peak-percent"
+        for args in (base, qsa):
+            for pct in (None, 0, 25, 50, 75, 100):
+                argv = self.invoke(args + ([] if pct is None else ["--query-peak-percent", str(pct)]))["args"]
+                self.assertEqual(argv.count(flag), 1)
+                self.assertEqual(argv[argv.index(flag) + 1], str(50 if pct is None else pct))
+            for invalid in ("-1", "101", "0.5"):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + ["--query-peak-percent", invalid])
+        for args in (layer, base + ["--query-scorer", "meanq-cosine"],
+                     base + ["--score-agg", "max"], base + ["--lrfu"]):
+            argv = self.invoke(args)["args"]
+            self.assertEqual(argv[argv.index(flag) + 1], "0")
+            with self.assertRaises(SystemExit):
+                self.invoke(args + ["--query-peak-percent", "25"])
+
+    def test_legacy_tool_replay_override(self):
+        base = ["--backend", "hip", "--gpu", "0"]
+        flag = "--kvmem-legacy-tool-replay"
+        for dry in (True, False):
+            self.assertNotIn(flag, self.invoke(base, dry=dry)["args"])
+            for value, expected in (([], "96"), (["0"], "0"), (["32"], "32"), (["2048"], "2048")):
+                argv = self.invoke(base + ["--legacy-tool-replay"] + value, dry=dry)["args"]
+                self.assertEqual(argv.count(flag), 1)
+                self.assertEqual(argv[argv.index(flag) + 1], expected)
+        for extra in (["-1"], ["2049"], ["--no-history-reuse"], ["--recall-strategy", "layerwise"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(base + ["--legacy-tool-replay"] + extra)
+
+    def test_reasoning_history_default_and_overrides_reach_frontend(self):
+        for arch in ('qwen4exp', 'qwen35moe'):
+            self.write_arch(arch)
+            for flags, expected in (([], arch != 'qwen4exp'), (['--preserve-thinking'], True),
+                                    (['--no-preserve-thinking'], False)):
+                for dry in (True, False):
+                    caps = {'model_architectures': [arch]}
+                    with self.subTest(arch=arch, flags=flags, dry=dry), \
+                         mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                        cfg = self.invoke(['--backend', 'hip', '--gpu', '0', *flags], dry=dry)
+                        self.assertIs(cfg['preserve_thinking'], expected)
+                        self.assertTrue(cfg['client_reasoning_history'])
+
     def test_mcp_file_reaches_frontend_only(self):
         path = Path(self.directory.name) / 'mcp config.json'
         path.write_text('{"mcpServers": {}}', encoding='utf-8')
@@ -70,6 +117,107 @@ class BackendLaunch(unittest.TestCase):
         self.assertNotIn(str(path), cfg["args"])
         index = cfg["args"].index("--elastic-experts-headroom")
         self.assertEqual(cfg["args"][index:index + 3], ["--elastic-experts-headroom", "--threads", "4"])
+
+    def test_qwen4_dflash2_requires_verified_worker(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        draft = Path(self.directory.name) / 'model.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 2]}}).encode()
+        draft.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(2))
+        draft.with_name('config.json').write_text(json.dumps({
+            'architectures': ['DFlash2DraftModel'], 'block_size': 8, 'hidden_size': 2048,
+            'dflash_config': {'target_layer_ids': [19, 23, 27, 31, 35]},
+        }), encoding='utf-8')
+        args = ['--gpu', 'GPU-12345678', '--kv-type', 'q8_0', '--draft-method', 'dflash2',
+                '--draft-model', str(draft)]
+        with mock.patch.dict(os.environ, {'STRATA_POLY_DMTP_DIR': ''}):
+            for extra, window in [([], 6), (['--mtp-drafts', '7'], 8), (['--mtp-drafts', '1'], 2)]:
+                native = self.invoke(args + extra)['args']
+                self.assertEqual(native[native.index('--dflash2') + 1], str(draft.resolve()))
+                self.assertIn('--kvmem-mtp', native)
+                self.assertNotIn('--draft-model', native)
+                self.assertEqual(native[native.index('--window') + 1], str(window))
+            for extra in (['--concurrency', '9'], ['--backend', 'hip'], ['--mtp-drafts', '0'],
+                          ['--kv-type', 'f16'], ['--dmtp-dir', 'auto'], ['--recall-strategy', 'layerwise'],
+                          ['--batch-mtp'], ['--', '--dflash2', 'override']):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    self.invoke(args + extra)
+            with self.assertRaises(SystemExit):
+                self.invoke(args[:-2])
+            caps = {'model_architectures': ['qwen4exp'], 'qwen4_dmtp': True}
+            with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+                caps.update(qwen4_dflash2=True, qwen4_dflash2_max_drafts=7,
+                            qwen4_dflash2_max_concurrency=1, qwen4_dflash2_kv_formats=['q8_0'])
+                cfg = self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+                self.assertTrue(cfg['kvmem_dflash2'])
+                self.assertFalse(cfg['kvmem_batch_dflash2'])
+                self.assertFalse(cfg['kvmem_dmtp'])
+                batch = args + ['--concurrency','8']
+                with self.assertRaises(SystemExit):
+                    self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                caps.update(qwen4_dflash2_max_concurrency=8)
+                cfg = self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                self.assertEqual(cfg['args'][cfg['args'].index('--batch') + 1], '8')
+                self.assertIn('--dflash2', cfg['args'])
+                self.assertTrue(cfg['kvmem_batch_dflash2'])
+                self.assertNotIn('--batch-mtp', cfg['args'])
+                with self.assertRaises(SystemExit):
+                    self.invoke(batch + ['--prefill', '1'])
+                buckets = 'STRATA_POLY_BATCH_DF2_BUCKETS'
+                probe = 'KVMEM_POLY_DF2_BUSY_PROBE'
+                with mock.patch.dict(os.environ, {buckets:'', probe:'0', 'KVMEM_POLY_DF2_SCHEDULE':'adaptive'}):
+                    self.assertEqual(self.invoke(batch)['env'][buckets], 'default')
+                    self.assertNotIn(buckets, self.invoke(args + ['--concurrency','6'])['env'])
+                    with mock.patch.dict(os.environ, {probe:'1'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                    with mock.patch.dict(os.environ, {buckets:'3,3,2,2,1,1,1,1'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                    with mock.patch.dict(os.environ, {'KVMEM_POLY_DF2_SCHEDULE':'fixed'}):
+                        self.assertNotIn(buckets, self.invoke(batch)['env'])
+                for key, value in [('KVMEM_POLY_DF2_SCHEDULE','mtp'),('KVMEM_POLY_DF2_GRAPH','yes'),
+                                   (probe, 'yes')]:
+                    with mock.patch.dict(os.environ, {key:value}), self.assertRaises(SystemExit):
+                        self.invoke(batch)
+                with mock.patch.dict(os.environ, {'KVMEM_POLY_DF2_SCHEDULE':'adaptive', 'KVMEM_POLY_DF2_GRAPH':'1'}):
+                    with self.assertRaises(SystemExit):
+                        self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    caps['qwen4_dflash2_schedule'] = True
+                    with self.assertRaises(SystemExit):
+                        self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    caps['qwen4_dflash2_slot_graph'] = True
+                    configured = self.invoke(batch, dry=False, devices='0, GPU-12345678\n')
+                    self.assertTrue(configured['kvmem_batch_dflash2'])
+                    self.assertNotIn('--batch-mtp', configured['args'])
+                for forbidden in ('STRATA_POLY_BATCH_DF2', 'STRATA_POLY_MULTI_SEG_ATTN'):
+                    with mock.patch.dict(os.environ, {forbidden:'0'}), self.assertRaises(SystemExit):
+                        self.invoke(batch)
+            self.write_arch('qwen35moe')
+            with self.assertRaises(SystemExit):
+                self.invoke(args)
+
+    def test_nvfp4_kv_requires_qwen4_cuda_and_worker_support(self):
+        args = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--draft-method", "none"]
+        self.write_arch("qwen35moe", tensor="blk.0.attn_q.weight")
+        with self.assertRaises(SystemExit):
+            self.invoke(args)
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        with self.assertRaises(SystemExit):
+            self.invoke(["--backend", "hip", "--gpu", "0", "--kv-type", "nvfp4"])
+        with self.assertRaises(SystemExit):
+            self.invoke(["--gpu", "GPU-12345678", "--kv-type", "k8v4"])
+        caps = {"model_architectures": ["qwen4exp"], "qwen4_dmtp": True}
+        devices = "0, GPU-12345678\n"
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for formats in (None, ["f16", "q8_0"]):
+                caps["model_kv_formats"] = {"qwen4exp": formats}
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices=devices)
+            caps["model_kv_formats"]["qwen4exp"].append("nvfp4")
+            for dry in (True, False):
+                cfg = self.invoke(args, dry=dry, devices=devices)
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "nvfp4")
+                self.assertNotIn("--dmtp-weights", cfg["args"])
 
     def test_layerwise_is_opt_in_even_for_supported_qwen4(self):
         self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
@@ -102,6 +250,97 @@ class BackendLaunch(unittest.TestCase):
                     self.assertNotIn("--kvmem-query-scorer", enabled)
                     self.assertNotIn("--kvmem-graph-alpha", enabled)
 
+            nvfp4 = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--draft-method", "none",
+                     "--recall-strategy", "layerwise"]
+            caps["model_kv_formats"] = {"qwen4exp": ["f16", "q8_0", "nvfp4"]}
+            with self.assertRaises(SystemExit):
+                self.invoke(nvfp4, dry=False, devices="0, GPU-12345678\n")
+            profile["kv_formats"].append("nvfp4")
+            argv = self.invoke(nvfp4, dry=False, devices="0, GPU-12345678\n")["args"]
+            self.assertEqual(argv[argv.index("--kv") + 1], "nvfp4")
+
+            opts = base + ["--recall-strategy", "layerwise", "--layerwise-query-scorer", "qsa_indexer",
+                           "--layerwise-prefill-scorer", "indexer_raw", "--layerwise-indexer-half-life", "4096"]
+            for caps_update in ({}, {"qsa_indexer": True}):
+                profile.update(caps_update)
+                with self.assertRaises(SystemExit):
+                    self.invoke(opts, dry=False, devices="0, GPU-12345678\n")
+            profile["indexer_half_life"] = True
+            argv = self.invoke(opts, dry=False, devices="0, GPU-12345678\n")["args"]
+            for key, value in (("query-scorer", "qsa_indexer"), ("prefill-scorer", "indexer_raw"),
+                               ("indexer-half-life", "4096")):
+                name = "--kvmem-layerwise-" + key
+                self.assertEqual(argv.count(name), 1)
+                self.assertEqual(argv[argv.index(name) + 1], value)
+
+    def test_layerwise_embedded_mtp_uses_verified_window(self):
+        self.write_arch("qwen4exp", tensor="blk.0.attn_q.weight")
+        options = ["--gpu", "GPU-12345678", "--kv-type", "q8_0", "--recall-strategy", "layerwise",
+                   "--draft-method", "mtp", "--mtp-drafts", "3", "--history-reuse",
+                   "--layerwise-query-scorer", "qsa_indexer", "--layerwise-prefill-scorer", "indexer_raw",
+                   "--layerwise-indexer-half-life", "4096"]
+        mtp = {"available": True, "max_draft_tokens": 3, "adaptive": True, "state_modes": ["native"],
+               "history_policies": ["first-layer"], "default_history_policy": "first-layer"}
+        profile = {
+            "available": True, "current_layer_q": True, "query_replay": False, "position_policy": "original",
+            "model_architectures": ["qwen4exp"], "max_devices": 1, "max_concurrency": 1,
+            "minimum_reserve_blocks": 3, "parallel_modes": ["single"], "kv_formats": ["f16", "q8_0"],
+            "qsa_indexer": True, "indexer_half_life": True, "speculative": {"mtp": mtp},
+        }
+        caps = {"model_architectures": ["qwen4exp"], "recall_strategy_revision": 1,
+                "recall_strategies": {"legacy": {"available": True}, "layerwise": profile}}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            def launch(extra):
+                return self.invoke(options + extra, dry=False, devices="0, GPU-12345678\n")
+            for extra in ([], ["--layerwise-mtp-history", "first-layer"]):
+                config = launch(extra)
+                argv = config["args"]
+                self.assertEqual(argv[argv.index("--window") + 1], "4")
+                self.assertIn("--kvmem-mtp", argv)
+                self.assertNotIn("--no-draft", argv)
+                self.assertEqual(config["kvmem_mtp_drafts_max"], 3)
+                if extra:
+                    self.assertEqual(argv[argv.index("--kvmem-layerwise-mtp-history") + 1], "first-layer")
+            for extra in (["--layerwise-mtp-history", "upstream-global"],
+                          ["--draft-model", str(Path(self.directory.name) / "model.gguf")]):
+                with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                    launch(extra)
+            self.assertNotIn("kvmem_working_set", config)
+            pins = ["--pin-read-steps", "20", "--pin-reread-steps", "40", "--pin-edit-steps", "20", "--pin-cap", "8192"]
+            with self.assertRaises(SystemExit):
+                launch(pins)
+            profile["working_set_pins"] = True
+            with self.assertRaises(SystemExit):
+                launch(pins)
+            profile["dynamic_pin_budget"] = True
+            cfg = launch(pins)
+            self.assertEqual(cfg["kvmem_working_set"], {"read_steps": 20, "reread_steps": 40,
+                             "edit_steps": 20, "cap_tokens": 8192, "block_tokens": 32, "ratio_ppm": 200000})
+            custom = launch(pins[:-2] + ["--pin-ratio", "0.125"])["kvmem_working_set"]
+            self.assertEqual(custom["ratio_ppm"], 125000)
+            self.assertIsNone(custom["cap_tokens"])
+            self.assertNotIn("kvmem_working_set", launch(pins + ["--pin-ratio", "0"]))
+            self.assertNotIn("--pin-read-steps", cfg["args"])
+            with self.assertRaises(SystemExit):
+                launch(["--pin-read-steps", "-1"])
+            profile["speculative"].pop("mtp")
+            with self.assertRaises(SystemExit):
+                launch([])
+
+    def test_layerwise_indexer_options(self):
+        base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001", "--draft-method", "none", "--kv-type", "q8_0"]
+        opts = base + ["--recall-strategy", "layerwise"]
+        raw = ["--layerwise-prefill-scorer", "indexer_raw"]
+        flag = "--layerwise-indexer-half-life"
+        for argv in (base + raw, opts + [flag, "32"], opts + raw + [flag, "-1"],
+                     opts + raw + [flag, "4294967296"], opts + ["--layerwise-decode-query-rows", "8"]):
+            with self.assertRaises(SystemExit):
+                self.invoke(argv)
+        self.assertNotIn("--kvmem-layerwise-indexer-half-life", self.invoke(opts + raw)["args"])
+        for life in ("0", "4096"):
+            argv = self.invoke(opts + raw + [flag, life])["args"]
+            self.assertEqual(argv[argv.index("--kvmem-layerwise-indexer-half-life") + 1], life)
+
     def test_layerwise_single_cuda_options(self):
         base = ["--gpu", "GPU-00000000-0000-0000-0000-000000000001",
                 "--recall-strategy", "layerwise", "--draft-method", "none", "--kv-type", "q8_0",
@@ -122,7 +361,7 @@ class BackendLaunch(unittest.TestCase):
                 self.assertNotIn("--no-kvmem-" + key, argv)
         for extra in (["--concurrency", "2"], ["--kv-type", "int8"], ["--reserve", "128"],
                       ["--layerwise-activation-disk-mib", "1"], ["--backend", "hip", "--gpu", "0"],
-                      ["--draft-method", "mtp", "--mtp-drafts", "2"],
+                      ["--draft-method", "mtp", "--mtp-drafts", "4"],
                       ["--", "--no-kvmem-layerwise-sample-thinking"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit) as err:
                 self.invoke(base + extra, dry=False)
@@ -184,6 +423,30 @@ class BackendLaunch(unittest.TestCase):
                 self.assertEqual(worker_args[worker_args.index('--kv') + 1], 'fp8')
                 self.assertEqual(worker_args[worker_args.index('--prompt-batch') + 1], '4096')
                 self.assertIn('--kvmem-budget', worker_args)
+
+    def test_inkling_q4_requires_native_single_sequence_cuda_support(self):
+        args = ["--gpu", "GPU-12345678", "--kv-type", "q4_0", "--mtp-drafts", "0"]
+        devices = "0, GPU-12345678\n"
+        for arch in ("inkling2_loop", "inkling2"):
+            self.write_arch(arch)
+            caps = {"model_kv_formats": {"inkling2_loop": ["f16", "q8_0"]}}
+            with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args, dry=False, devices=devices)
+                caps["model_kv_formats"]["inkling2_loop"].append("q4_0")
+                cfg = self.invoke(args, dry=False, devices=devices)
+                self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "q4_0")
+                self.assertIn("--kvmem-budget", cfg["args"])
+                self.assertNotIn("--batch", cfg["args"])
+            for extra in (["--backend", "hip", "--gpu", "0"], ["--concurrency", "2"]):
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + extra)
+            with mock.patch.dict(os.environ, STRATA_INK_FLASH="0"), self.assertRaises(SystemExit):
+                self.invoke(args)
+        for arch in ("qwen4exp", "qwen35moe", "gemma4"):
+            self.write_arch(arch)
+            with self.assertRaises(SystemExit):
+                self.invoke(args)
 
     def test_inkling_q8_requires_the_worker_contract_when_gguf_is_inkling(self):
         import struct
@@ -293,6 +556,13 @@ class BackendLaunch(unittest.TestCase):
         self.assertEqual(cfg_cpu['vision']['elastic_idle_s'], 30.0)
         self.assertNotIn('elastic_mib', cfg_cpu['vision'])
 
+        for placement, flags in [('overlay', ['--vision-device', 'gpu', '--vision-elastic']),
+                                 ('resident', ['--vision-device', 'gpu']), ('cpu', ['--vision-device', 'cpu'])]:
+            cfg = self.invoke(base + flags + ['--recall-strategy', 'layerwise'])
+            self.assertEqual(cfg['vision']['gpu'], placement != 'cpu')
+            self.assertEqual(cfg['vision'].get('elastic', False), placement == 'overlay')
+            self.assertIn('--kvmem-recall-strategy', cfg['args'])
+
         # Rejected combinations
         rejected_cases = [
             ['--backend', 'hip', '--gpu', '0', '--vision-worker', str(vision_exe), '--mmproj', str(mmproj),
@@ -303,7 +573,6 @@ class BackendLaunch(unittest.TestCase):
             base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-elastic-mib', '128'],
             base + ['--vision-device', 'gpu', '--vision-idle-s', '15'],
             base + ['--vision-device', 'gpu', '--vision-elastic', '--vision-idle-s', '0'],
-            base + ['--vision-device', 'gpu', '--vision-elastic', '--recall-strategy', 'layerwise'],
         ]
         for bad in rejected_cases:
             with self.subTest(bad=bad), contextlib.redirect_stderr(io.StringIO()):
@@ -372,6 +641,87 @@ class BackendLaunch(unittest.TestCase):
                 self.assertIn("--kvmem-mtp", live["args"])
             self.assertIn("--batch-mtp-cap", live["args"])
 
+    def test_nvfp4_batch_mtp_requires_combined_worker_capability(self):
+        self.write_arch("qwen4exp")
+        args = ["--gpu", "GPU-12345678", "--kv-type", "nvfp4", "--concurrency", "2", "--mtp-drafts", "3"]
+        caps = {"model_architectures": ["qwen4exp"], "model_kv_formats": {"qwen4exp": ["nvfp4"]},
+                "qwen4_batch_mtp": True}
+        devices = "0, GPU-12345678\n"
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for formats in (None, ["q8_0"], "nvfp4"):
+                if formats is not None:
+                    caps["qwen4_batch_mtp_kv_formats"] = formats
+                with self.assertRaises(SystemExit):
+                    self.invoke(args + ["--batch-mtp"], dry=False, devices=devices)
+            caps["qwen4_batch_mtp_kv_formats"] = ["q8_0", "nvfp4"]
+            for flags in (["--batch-mtp"], ["--", "--batch-mtp"]):
+                live = self.invoke(args + flags, dry=False, devices=devices)
+                self.assertIn("--kvmem-mtp", live["args"])
+                self.assertEqual(live["args"].count("--batch-mtp"), 1)
+                self.assertEqual(live["args"][live["args"].index("--kv") + 1], "nvfp4")
+            with mock.patch.dict(os.environ, STRATA_BATCH_MTP="1"):
+                self.assertIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
+            self.assertNotIn("--batch-mtp", self.invoke(args, dry=False, devices=devices)["args"])
+
+    def test_inkling_quantized_dspark_requires_capability(self):
+        root = Path(self.directory.name)
+        draft = root / 'dspark.gguf'
+        self.write_arch('dflash', tensor='markov_w1.weight')
+        data = (root / 'model.gguf').read_bytes()
+        info = struct.pack('<IQIQ', 1, 1, 0, 0)
+        offset = data.index(info, data.index(b'markov_w1.weight'))
+        draft.write_bytes(data[:offset] + struct.pack('<IQIQ', 1, 32, 8, 0) + data[offset+len(info):] + bytes(34))
+        self.write_arch('inkling2')
+        args = ['--gpu', 'GPU-12345678', '--mtp-drafts', '3', '--draft-model', str(draft)]
+        caps = {'inkling2_dspark': True, 'inkling2_dspark_batch': True}
+        with mock.patch.object(self.launcher, 'probe_worker', return_value=caps):
+            with self.assertRaises(SystemExit):
+                self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+            caps['inkling2_dspark_q8'] = True
+            cfg = self.invoke(args, dry=False, devices='0, GPU-12345678\n')
+            self.assertIn(str(draft.resolve()), cfg['args'])
+
+    def test_batch_mtp_limit_and_curated_vocab(self):
+        self.write_arch("qwen4exp")
+        root = Path(self.directory.name)
+        preset = root / "source/data/draft_vocab.bin"
+        preset.parent.mkdir()
+        preset.write_bytes(struct.pack("<iii", 2, 0, 7))
+        base = ["--gpu", "GPU-12345678", "--concurrency", "4", "--kv-type", "q8_0", "--mtp-drafts", "2"]
+        options = ["--batch-mtp", "--batch-mtp-cap", "2", "--draft-vocab-file", "en-cjk"]
+        caps = {"model_architectures": ["qwen4exp"], "qwen4_batch_mtp": True}
+        with mock.patch.object(self.launcher, "probe_worker", return_value=caps):
+            for feature in ("qwen4_batch_mtp_cap", "qwen4_draft_vocab_file"):
+                with self.assertRaises(SystemExit):
+                    self.invoke(base + options, dry=False, devices="0, GPU-12345678\n")
+                caps[feature] = True
+            for flags in (options, ["--", *options]):
+                argv = self.invoke(base + flags, dry=False, devices="0, GPU-12345678\n")["args"]
+                for key, value in (("--batch-mtp-cap", "2"), ("--draft-vocab-file", str(preset.resolve()))):
+                    self.assertEqual(argv.count(key), 1)
+                    self.assertEqual(argv[argv.index(key) + 1], value)
+        default = self.invoke(base)["args"]
+        self.assertNotIn("--batch-mtp-cap", default)
+        self.assertNotIn("--draft-vocab-file", default)
+        auto = self.invoke(base + ["--batch-mtp", "--batch-mtp-cap", "0"])["args"]
+        self.assertEqual(auto[auto.index("--batch-mtp-cap")+1], "0")
+        for flags in (["--batch-mtp-cap", "1"], ["--batch-mtp", "--batch-mtp-cap", "5"],
+                      ["--batch-mtp", "--batch-mtp-cap", "-1"], ["--batch-mtp", "--batch-mtp-cap", "9"],
+                      [*options, "--", "--batch-mtp-cap", "1"], [*options, "--", "--draft-vocab", "8"],
+                      ["--draft-vocab-file", "en-cjk", "--mtp-drafts", "0"]):
+            with self.subTest(flags=flags), self.assertRaises(SystemExit):
+                self.invoke(base + flags)
+        for contents in (b"", b"x", struct.pack("<i", -1), struct.pack("<ii", 2, 2)):
+            preset.write_bytes(contents)
+            with self.assertRaises(SystemExit):
+                self.invoke(base + options)
+        preset.write_bytes(struct.pack("<i", 5))
+        with self.assertRaises(ValueError):
+            self.launcher.draft_vocab_path(str(preset), root, {"tokenizer.ggml.tokens": {"count": 5}})
+        self.write_arch("qwen35moe")
+        with self.assertRaises(SystemExit):
+            self.invoke(base + ["--draft-vocab-file", str(preset)])
+
     def test_batch_mtp_console_contract(self):
         from launcher.config import normalize
         from launcher.worker import require_launch_features
@@ -399,7 +749,7 @@ class BackendLaunch(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.invoke(base)
         self.write_arch("qwen4exp")
-        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--mtp-drafts", "0"],
+        for extra in (["--concurrency", "1"], ["--kv-type", "f16"], ["--kv-type", "q4_0"], ["--mtp-drafts", "0"],
                       ["--backend", "hip", "--gpu", "0"], ["--prefill", "2"]):
             with self.subTest(extra=extra), self.assertRaises(SystemExit):
                 self.invoke(base + extra)

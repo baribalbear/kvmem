@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 
 from .config import DEFAULTS, SPECULATIVE_PROFILES, ROOT, normalize
 from .keep_bands import apply_worker_keep_compat, resolve_keep_bands
-from .recall import LAYERWISE_RESOURCES, recall_args, strategy
+from .recall import INDEXER_FLAGS, LAYERWISE_RESOURCES, recall_args, strategy
 
 MANIFEST = ROOT / 'scripts/launcher-capabilities.json'
 NINFER_KV = ('bf16', 'int8', 'fp8', 'nvfp4', 'k8v4', 'rk8v4', 'rk4v4', 'rk4v4-e8', 'rk2v4-e8')
@@ -38,8 +38,11 @@ def scoring_settings(argv):
     """Scoring metadata for UI and CLI consumers of the same native argv."""
     def value(flag, default):
         return argv[argv.index(flag) + 1] if flag in argv else default
+    channels = {}
+    if '--kvmem-query-peak-percent' in argv:
+        channels['query_peak_percent'] = int(value('--kvmem-query-peak-percent', None))
     if value('--kvmem-recall-strategy', 'legacy') == 'layerwise':
-        result = {'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
+        result = {**channels, 'strategy': 'layerwise', 'current_layer_q': True, 'query_replay': False}
         if '--kvmem-layerwise-checkpoint-target' in argv:
             result['checkpoint_target'] = int(value('--kvmem-layerwise-checkpoint-target', None))
         for arg in argv:
@@ -49,11 +52,16 @@ def scoring_settings(argv):
                 result['sample_thinking'] = False
         if '--kvmem-layerwise-mtp-history' in argv:
             result['mtp_history'] = value('--kvmem-layerwise-mtp-history', None)
+        for flag in INDEXER_FLAGS.values():
+            if flag in argv:
+                name = flag.removeprefix('--kvmem-layerwise-').replace('-', '_')
+                raw = value(flag, None)
+                result[name] = int(raw) if name == 'indexer_half_life' else raw
         for _, (flag, _) in LAYERWISE_RESOURCES.items():
             if flag in argv:
                 result[flag.removeprefix('--kvmem-layerwise-').replace('-', '_').replace('_mib', '_bytes')] = int(value(flag, None)) << 20
         return result
-    return {'scorer': value('--kvmem-query-scorer', 'page-softmax'),
+    return {**channels, 'scorer': value('--kvmem-query-scorer', 'page-softmax'),
             'agg': value('--kvmem-score-agg', 'mean'), 'lrfu': '--kvmem-lrfu' in argv,
             'lambda': float(value('--kvmem-lrfu-lambda', .5)),
             'top_frac': float(value('--kvmem-lrfu-top-frac', .9)),
@@ -212,10 +220,12 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     data = copy.deepcopy(data)
     params = data.get('parameters') if isinstance(data, dict) else None
     if isinstance(params, dict):
-        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
+        for key in ('Worker', 'Model', 'DraftModel', 'DmtpDir', 'DraftVocabFile', 'ChatTemplateFile', 'Mmproj', 'Lora', 'DiskPath',
                     'Tokenizer', 'PolystrataSource', 'Python', 'VisionWorker', 'RadianceHome', 'RocmPath'):
             value = params.get(key)
             if isinstance(value, str) and value:
+                if key == 'DraftVocabFile' and value == 'en-cjk':
+                    continue
                 if key == 'DmtpDir' and value.strip().lower() == 'auto':
                     params[key] = 'auto'
                     continue
@@ -277,6 +287,13 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
     tokens = token_settings(backend, p, supplied=supplied)
     p.update(tokens['effective'])
     _speculative(p, supplied)
+    if backend == 'ninfer':
+        from model_health import glimmer_checks, glimmer_components
+        components = glimmer_components(p['Model'])
+        if components is not None:
+            for _, _, message, _, _ in glimmer_checks(p, p['SpeculativeMode'], components):
+                raise ValueError(message)
+            p['KvType'] = 'bf16'
     p['KvType'] = p.get('KvType') or ('int8' if backend == 'ninfer' else 'q8_0')
     argv = [p['Worker']]
 
@@ -323,6 +340,10 @@ def build_plan(data, root=ROOT, *, platform=None, reveal_secrets=False, worker_c
             for flag, key in [('--spec', 'SpeculativeMode'), ('--draft-tokens', 'MtpDrafts'),
                               ('--ngram-draft-tokens', 'NgramDrafts'), ('--ngram-min-match', 'NgramMinMatch')]:
                 pair(flag, p[key])
+        else:
+            # SpeculativeMode=none must reach the worker. Without --spec it picks its own drafter
+            # and, when no --spec is given, the legacy lookup-ngram default, which KVMem rejects.
+            pair('--spec', 'none')
         if p['AdaptiveMtp']:
             argv.append('--adaptive-mtp')
         if p['FastPrefill']:

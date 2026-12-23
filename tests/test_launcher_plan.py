@@ -41,6 +41,24 @@ class PlanTest(unittest.TestCase):
     def plan(self, backend='ninfer', **values):
         return build_plan(self.config(backend, **values))
 
+    def test_polystrata_dflash2_assets_and_policy(self):
+        self.models['polystrata'] = self.models['llamacpp']
+        draft = self.directory / 'draft file.safetensors'
+        draft.touch()
+        good = dict(SpeculativeMode='dflash2', DraftModel=str(draft), DraftTokens=5, KvType='q8_0')
+        def settings(**changes):
+            cfg = self.config('polystrata', **{**good, **changes})
+            return normalize(cfg, ['polystrata'])['parameters']
+        self.assertEqual(settings()['DraftPolicy'], 'adaptive')
+        self.assertEqual(settings(DraftTokens=7)['DraftTokens'], 7)
+        self.assertEqual(settings(Concurrency=8)['Concurrency'], 8)
+        for bad in (dict(Concurrency=9), dict(DraftTokens=8), dict(Vision=True), dict(KvType='f16'),
+                    dict(Concurrency=2, BatchMtpCap=0), dict(DraftVocabFile='en-cjk'),
+                    dict(RecallStrategy='layerwise'), dict(DraftModel=str(self.models['llamacpp'])),
+                    dict(DraftModel=''), dict(SpeculativeMode='mtp', DraftTokens=3)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                settings(**bad)
+
     def test_explicit_ninfer_thinking_flags_and_worker_requirement(self):
         for mode, preserve in (('on', False), ('off', True)):
             with self.subTest(mode=mode, preserve=preserve):
@@ -93,8 +111,8 @@ class PlanTest(unittest.TestCase):
             normalize(poly_cfg(RocmPath='C:/rocm'), ['polystrata'])
         with self.assertRaisesRegex(ValueError, 'AMD HIP'):
             normalize(poly_cfg(Gpu='GPU-' + 'a' * 32), ['polystrata'])
-        with self.assertRaisesRegex(ValueError, 'layerwise'):
-            normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        lw = normalize(poly_cfg(RecallStrategy='layerwise'), ['polystrata'])
+        self.assertEqual(lw['parameters']['VisionResidency'], 'overlay')
         with self.assertRaisesRegex(ValueError, 'resident, overlay or cpu'):
             normalize(poly_cfg(VisionResidency='invalid'), ['polystrata'])
 
@@ -210,6 +228,21 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Worker changed'):
                 probe_worker(self.worker, 'ninfer')
 
+    def test_llamacpp_draft_gpu_layers(self):
+        draft = dict(SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(self.models['llamacpp']))
+        flags = ('--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft')
+        for flag in flags:
+            for value in ('0', '5'):
+                with self.subTest(flag=flag, value=value):
+                    plan = self.plan('llamacpp', **draft, WorkerArgs=['--n-gpu-layers', '47', flag, value])
+                    self.assertEqual(plan['argv'][-4:], ['--n-gpu-layers', '47', flag, value])
+            with self.assertRaises(ValueError):
+                self.plan('ninfer', WorkerArgs=[flag, '0'])
+        for args in (['-ngld'], ['-ngld', '-1'], ['-ngld', '1.5'], ['-ngld', '0;echo'],
+                     ['-ngld', '0', '--spec-draft-ngl', '1']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.plan('llamacpp', **draft, WorkerArgs=args)
+
     def test_fixed_lora(self):
         adapter = self.directory / 'rank two.gguf'
         adapter.touch()
@@ -283,6 +316,11 @@ class PlanTest(unittest.TestCase):
                 self.plan(**{key: -1})
             with self.assertRaises(ValueError):
                 self.plan('llamacpp', **{key: 0})
+
+    def test_ninfer_explicit_no_drafting(self):
+        args = self.plan('ninfer', SpeculativeMode='none', NgramDrafts=0)['argv']
+        self.assertEqual(args[args.index('--spec') + 1], 'none')
+        self.assertNotIn('--draft-tokens', args)
 
     def test_speculative_capability_boundaries(self):
         for backend, values in [('ninfer', dict(SpeculativeMode='dflash2', DraftPolicy='adaptive')),

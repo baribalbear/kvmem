@@ -39,6 +39,29 @@ inline ToolRefreshMode parse_tool_refresh_mode(const char* raw,
     return default_mode;
 }
 
+constexpr uint32_t default_tool_replay_tokens = 96;
+
+// The refresh already selected the view at end. While replay appends the
+// suffix, protect only the intersection of that Recent window and the prefix.
+// Both counts include a partially filled last page.
+inline uint32_t tool_replay_recent_pages(uint32_t begin_pages, uint32_t end_pages,
+                                         uint32_t recent_pages) noexcept {
+    const auto fixed_start = end_pages - std::min(end_pages, recent_pages);
+    return begin_pages > fixed_start ? begin_pages - fixed_start : 0;
+}
+
+// A partially filled checkpoint page belongs to both ranges. Check the
+// append range first so a hole there still diagnoses a suffix gap.
+inline const char* tool_replay_gap(const std::vector<uint64_t>& resident,
+                                   const std::vector<uint64_t>& required,
+                                   uint64_t first_suffix_page, uint64_t end_pages) noexcept {
+    for (auto id = first_suffix_page; id < end_pages; ++id)
+        if (!std::binary_search(resident.begin(), resident.end(), id)) return "suffix_gap";
+    if (!std::includes(resident.begin(), resident.end(), required.begin(), required.end()))
+        return "prefix_gap";
+    return nullptr;
+}
+
 struct ToolRefreshConfig {
     ToolRefreshMode mode = ToolRefreshMode::Prefill;
     uint32_t stride_tokens = 256;
@@ -791,6 +814,46 @@ struct PassiveCaptureSegment {
     int64_t end = -1;
     PassiveCaptureRole role = PassiveCaptureRole::None;
 };
+
+// The probe always scores the original tail. Replay only its requested suffix,
+// reserving one more position for the last prompt token under the query cap.
+inline int64_t tool_replay_checkpoint(const PassiveCaptureSegment& segment, int64_t prompt_end,
+                                      uint32_t requested, uint32_t replay_limit) noexcept {
+    if (!requested || segment.role != PassiveCaptureRole::ToolTail || segment.begin < 0 ||
+        segment.end <= segment.begin || prompt_end <= 0 || segment.end != prompt_end - 1)
+        return -1;
+    const auto rows = std::min<int64_t>(requested, segment.end - segment.begin);
+    return rows < replay_limit ? segment.end - rows : -1;
+}
+
+// Only the two Legacy execution optimizations default to automatic use.
+// An explicit 1 still needs all the worker's eligibility checks. Preserve
+// the old fail-closed behavior for empty and unrecognized values.
+inline bool tool_optimization_allowed(const char* value) noexcept {
+    return !value || std::strcmp(value, "1") == 0;
+}
+
+// Keep the larger of the configured device reserve and the transient buffer floor.
+// Too little room simply leaves every expert read on the host mirror.
+inline size_t tool_expert_reserve_bytes(int reserve_mib) noexcept {
+    return size_t(std::max(640, reserve_mib)) << 20;
+}
+
+inline size_t tool_expert_scratch_bytes(size_t free_bytes, size_t reserve_bytes) noexcept {
+    const size_t room = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
+    return room < (size_t(8) << 20) ? 0 : std::min(size_t(192) << 20, room);
+}
+
+// Keep the exact two logical appends. An eviction before the first
+// append is fine (it leaves at least reserve rows). Never combine across
+// an eviction that would occur only before the second append.
+inline bool tool_pack_fits(uint64_t visible, uint64_t capacity, uint32_t reserve,
+                           uint32_t first, uint32_t tail) noexcept {
+    if (!first || !tail || visible > capacity || reserve > capacity ||
+        first > reserve || tail > reserve - first) return false;
+    const auto room = capacity - visible;
+    return first > room || uint64_t(first) + tail <= room;
+}
 
 inline uint32_t effective_text_tokens_in_span(
     int64_t begin,

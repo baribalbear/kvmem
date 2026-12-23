@@ -4,7 +4,7 @@ import json
 import math
 import re
 from pathlib import Path
-from .recall import LAYERWISE_RESOURCES, validate_recall
+from .recall import SEALKV_FORMATS, LAYERWISE_RESOURCES, validate_recall
 
 ROOT = Path(__file__).resolve().parents[2]
 SPECULATIVE_PROFILES = json.loads((ROOT / 'scripts/speculative-capabilities.json').read_text(encoding='utf-8-sig'))
@@ -78,7 +78,6 @@ ENGINE_DEFAULTS = {'ninfer': {'Context': 262144,
                 'MaxTokens': 0,
                 'ThinkingBudget': 8192,
                 'ReasoningEffort': 'medium',
-                'PreserveThinking': True,
                 'HostMiB': 12288,
                 'Concurrency': 1,
                 'QueryScorer': 'page-softmax',
@@ -117,24 +116,29 @@ STRINGS = {'StateCacheType', 'EmbeddingPlacement', 'WeightPlacement', 'RadianceH
            'VisionResidency',
            'DeviceProfile', 'ScoreAggregation', 'QueryScorer', 'ApiKey', 'ModelAlias', 'LogLevel',
            'ChatTemplateFile', 'ThinkingMode', 'ReasoningEffort', 'SpeculativeMode', 'DraftPolicy', 'DraftModel',
-           'DmtpDir', 'DmtpWeights'}
-INTEGERS = {'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
+           'DmtpDir', 'DmtpWeights', 'DraftVocabFile'}
+INTEGERS = {'QueryPeakPercent', 'BatchMtpCap', 'CpuThreads', 'VisionCacheMiB', 'WeightHostMiB', 'BlockTokens', 'VramReserveMiB', 'Context', 'Budget', 'Reserve', 'HostMiB', 'Prefill', 'MaxTokens', 'Port',
             'MtpDrafts', 'NgramDrafts', 'NgramMinMatch', 'Concurrency', 'RetainedSessions',
             'VisionTokens', 'ThinkingBudget', 'SinkTokens', 'RecentTokens', 'DiskMiB', 'DraftTokens',
             'QueryMaxTokens', 'QueryReplayMaxTokens', 'ReplayMaxTokens', 'CheckpointExtraRecomputeTokens', 'CacheMinTokens'}
 BOOLEANS = {'AdaptiveMtp', 'FastPrefill', 'Vision', 'NoLrfu', 'Lrfu', 'PreserveThinking', 'TensorParallel',
             'DraftScreen', 'Leviathan'}
 DECIMALS = {'LrfuLambda', 'LrfuTopFraction', 'GraphAlpha'}
-STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory'))
+STRINGS.update(('RecallStrategy', 'LayerwiseMtpHistory', 'LayerwiseQueryScorer', 'LayerwisePrefillScorer'))
+INTEGERS.update(('LayerwiseIndexerHalfLife', 'PinEditSteps', 'PinRereadSteps', 'PinReadSteps', 'PinCap'))
+DECIMALS.add('PinRatio')
 INTEGERS.add("LayerwiseCheckpointTarget")
 BOOLEANS.add('LayerwiseSampleThinking')
 INTEGERS.update(LAYERWISE_RESOURCES)
 # Deliberately limited native escape hatch. Common options must not be duplicated.
 MCP_OPTIONS = {'llamacpp': '--mcp-servers-config', 'polystrata': '--mcp-config'}
-NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', MCP_OPTIONS['llamacpp']},
+DRAFT_GPU_LAYER_FLAGS = {'--spec-draft-ngl', '-ngld', '--n-gpu-layers-draft'}
+NATIVE = {'llamacpp': {'--threads', '--threads-batch', '--n-gpu-layers', '--reasoning-summary',
+                       MCP_OPTIONS['llamacpp'], *DRAFT_GPU_LAYER_FLAGS},
           'radiance': {'--http-threads'}, 'ninfer': {'--threads', '--cuda-graph-allowance-mib'},
           'polystrata': {'--threads', '--elastic-headroom-mib', '--elastic-physical-reserve-mib',
-                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', MCP_OPTIONS['polystrata']}}
+                        '--attn-requant', '--expert-swaps', '--ram-experts-mib', '--expert-profile',
+                        MCP_OPTIONS['polystrata']}}
 NATIVE_SWITCHES = {'polystrata': {'--elastic-experts', '--elastic-experts-headroom', '--loop-bf16', '--batch-mtp'}}
 # Native options whose value is one of a fixed set of words.
 NATIVE_CHOICES = {'ninfer': {'--reasoning-loop': ('off', 'stop', 'conclude')}}
@@ -178,7 +182,8 @@ def normalize(data, backends, *, path_root=None):
     for key, value in p.items():
         if key in STRINGS and (not isinstance(value, str) or '\x00' in value or len(value) > 8192):
             raise ValueError(f'{key} must be a string without NUL characters')
-        if key in INTEGERS and (type(value) is not int or not 0 <= value <= 2147483647):
+        if key in INTEGERS and (type(value) is not int or not 0 <= value <= (
+                0xffffffff if key in ('LayerwiseIndexerHalfLife', 'PinCap') else 2147483647)):
             raise ValueError(f'{key} must be a nonnegative integer')
         if key in BOOLEANS and type(value) is not bool:
             raise ValueError(f'{key} must be boolean')
@@ -258,8 +263,14 @@ def normalize(data, backends, *, path_root=None):
         raise ValueError('Concurrency must be 1..8')
     if p.get('ChatTemplateFile') and not Path(p['ChatTemplateFile']).is_file():
         raise ValueError('ChatTemplateFile must be an existing template file')
-    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
-        raise ValueError('DMTP options configure PolyStrata only')
+    if p['Backend'] != 'polystrata' and {'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan',
+                                           'DraftVocabFile', 'BatchMtpCap'} & p.keys():
+        raise ValueError('These draft options configure PolyStrata only')
+    if p.get('DraftVocabFile') and p['DraftVocabFile'] != 'en-cjk':
+        vocab = Path(path_root or '.') / p['DraftVocabFile']
+        if not vocab.is_file():
+            raise ValueError('DraftVocabFile must be en-cjk or an existing token ID file')
+        p['DraftVocabFile'] = str(vocab.resolve())
     if 'DmtpWeights' in p and p['DmtpWeights'] not in {'auto', 'nvfp4', 'q8', 'bf16'}:
         raise ValueError('DmtpWeights must be auto, nvfp4, q8 or bf16')
     if p.get('DmtpDir'):
@@ -268,8 +279,15 @@ def normalize(data, backends, *, path_root=None):
             p['DmtpDir'] = 'auto'
         elif not Path(dmtp_raw).is_dir():
             raise ValueError('DmtpDir must be an existing DMTP directory or "auto"')
-    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan'} & p.keys():
+    if {'SpeculativeMode', 'DraftTokens', 'DraftPolicy', 'DraftModel', 'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'BatchMtpCap', 'DraftVocabFile'} & p.keys():
         mode = p.get('SpeculativeMode', 'dmtp' if p.get('DmtpDir') else ('mtp' if p.get('MtpDrafts', 0) else 'none'))
+        if 'BatchMtpCap' in p:
+            if (mode != 'mtp' or p.get('DraftModel') or p.get('DmtpDir') or p.get('RecallStrategy', 'legacy') != 'legacy'
+                    or p.get('KvType', 'q8_0') not in ('q8_0', 'nvfp4') or not 2 <= p.get('Concurrency', 1) <= 8
+                    or p['BatchMtpCap'] > p['Concurrency']):
+                raise ValueError('BatchMtpCap requires embedded Qwen4 MTP, Legacy, Q8_0 or NVFP4 and 2..8 slots (0..Concurrency)')
+        if p.get('DraftVocabFile') and mode not in ('mtp', 'dmtp'):
+            raise ValueError('DraftVocabFile requires Qwen4 MTP or DMTP')
         profile = SPECULATIVE_PROFILES[p['Backend']].get(mode)
         if profile is None:
             raise ValueError('Unsupported SpeculativeMode')
@@ -284,7 +302,7 @@ def normalize(data, backends, *, path_root=None):
             raise ValueError('DraftTokens conflicts with MtpDrafts')
         if 'DraftPolicy' in p and 'AdaptiveMtp' in p and (policy == 'adaptive') != p['AdaptiveMtp']:
             raise ValueError('DraftPolicy conflicts with AdaptiveMtp')
-        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'guess'):
+        if p['Backend'] == 'polystrata' and mode in ('mtp', 'dmtp', 'dflash2', 'guess'):
             policy = 'adaptive'
             p['DraftPolicy'] = policy
             p.pop('AdaptiveMtp', None)
@@ -308,11 +326,18 @@ def normalize(data, backends, *, path_root=None):
                 raise ValueError('NInfer uses an embedded draft component')
             if profile['draft_asset'] == 'required_gguf' and not draft:
                 raise ValueError(f'{mode} requires DraftModel with a compatible GGUF')
-            if draft and (Path(draft).suffix.lower() != '.gguf' or not Path(draft).is_file()):
+            if profile['draft_asset'] == 'required_safetensors':
+                if not draft or Path(draft).suffix.lower() != '.safetensors' or not Path(draft).is_file():
+                    raise ValueError('PolyStrata DFlash2 requires an existing .safetensors DraftModel')
+                if (p.get('RecallStrategy', 'legacy') != 'legacy' or p.get('KvType', 'q8_0') != 'q8_0'
+                        or p.get('DmtpDir') or p.get('Vision') or p.get('BatchMtpCap') is not None):
+                    raise ValueError('PolyStrata DFlash2 requires legacy Q8_0 KV, text-only and no DMTP or batch MTP')
+                p.setdefault('KvType', 'q8_0')
+            elif draft and (Path(draft).suffix.lower() != '.gguf' or not Path(draft).is_file()):
                 raise ValueError('DraftModel must be an existing GGUF file')
     if p['Backend']=='polystrata':
-        if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8'}:
-            raise ValueError('PolyStrata KV formats: Qwen4/Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0')
+        if p.get('KvType','f16') not in {'f16','q8_0','int8','int8k','fp8','nvfp4','q4_0',*SEALKV_FORMATS}:
+            raise ValueError('PolyStrata KV formats: Qwen4 f16/q8_0/nvfp4/sk4v4/sk4v2 (CUDA SM80+), Qwen3.5 f16/q8_0, Gemma f16/int8/int8k, Inkling f16/fp8/q8_0/q4_0 (Q4_0 requires Windows CUDA SM80+ and concurrency 1)')
         if ',' in p.get('Gpu',''): raise ValueError('PolyStrata currently supports one GPU')
         if p.get('ReasoningEffort') not in (None,'none','minimal','low','medium','high','xhigh','max'): raise ValueError('PolyStrata reasoning effort must be none, minimal, low, medium, high, xhigh or max')
     gpu = p.get('Gpu', '')
@@ -346,6 +371,9 @@ def normalize(data, backends, *, path_root=None):
     index = 0
     while index < len(args):
         flag = args[index]
+        # The three llama.cpp spellings set the same native field.
+        if flag in DRAFT_GPU_LAYER_FLAGS and seen.intersection(DRAFT_GPU_LAYER_FLAGS):
+            raise ValueError(f'Duplicate draft GPU layer option: {flag}')
         if flag in seen:
             raise ValueError(f'Unsupported or duplicate native option: {flag}')
         seen.add(flag)
@@ -398,6 +426,25 @@ def normalize(data, backends, *, path_root=None):
             continue
         if flag not in NATIVE[p['Backend']] or index == len(args):
             raise ValueError(f'Unsupported or incomplete native option: {flag}')
+        if flag in DRAFT_GPU_LAYER_FLAGS and not re.fullmatch(r'[0-9]{1,6}', args[index]):
+            raise ValueError(f'{flag} requires a nonnegative draft GPU layer count')
+        if flag == '--reasoning-summary':
+            if args[index] not in ('on', 'off'):
+                raise ValueError('--reasoning-summary requires on or off')
+            index += 1
+            continue
+        if flag == '--expert-profile':
+            # PolyStrata reads counts at startup and can create the file on first save.
+            value = args[index]
+            if (not value.strip() or value.lstrip().startswith('-') or len(value) > 8192
+                    or any(c in value for c in '\x00\r\n')):
+                raise ValueError('--expert-profile requires a file path')
+            path = Path(path_root or '.') / value
+            if path.exists() and not path.is_file():
+                raise ValueError('--expert-profile requires a file path')
+            args[index] = str(path.resolve())
+            index += 1
+            continue
         if flag == '--attn-requant':
             if args[index] not in ('q5_0', 'q4_0', 'iq4_nl'):
                 raise ValueError('Attention requantization must use q5_0, q4_0 or iq4_nl')

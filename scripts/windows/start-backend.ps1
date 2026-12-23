@@ -45,6 +45,8 @@ param(
     [string]$DraftModel,
     [string]$DmtpDir,
     [ValidateSet('auto', 'nvfp4', 'q8', 'bf16')][string]$DmtpWeights = 'auto',
+    [ValidateRange(0,8)][int]$BatchMtpCap,
+    [string]$DraftVocabFile,
     [switch]$DraftScreen,
     [switch]$Leviathan,
     [switch]$FastPrefill,
@@ -64,6 +66,14 @@ param(
     [ValidateRange(0, 2147483647)][int]$RecentTokens = 0,
     [ValidateSet('legacy', 'layerwise')][string]$RecallStrategy = 'legacy',
     [ValidateSet('upstream-global', 'first-layer')][string]$LayerwiseMtpHistory,
+    [ValidateSet('mean_k','qsa_indexer')][string]$LayerwiseQueryScorer,
+    [ValidateSet('attention','indexer_raw')][string]$LayerwisePrefillScorer,
+    [uint32]$LayerwiseIndexerHalfLife,
+    [ValidateRange(0,2147483647)][int]$PinEditSteps,
+    [ValidateRange(0,2147483647)][int]$PinRereadSteps,
+    [ValidateRange(0,2147483647)][int]$PinReadSteps,
+    [ValidateRange(0,1)][decimal]$PinRatio,
+    [uint32]$PinCap,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationRamMiB,
     [ValidateRange(0, 2147483647)][int]$LayerwiseActivationDiskMiB,
     [ValidateRange(1, 2147483647)][int]$LayerwiseStagingMiB,
@@ -81,6 +91,7 @@ param(
     [ValidateRange(0.0, 1.0)][double]$LrfuLambda = 0.5,
     [ValidateScript({ $_ -gt 0 -and $_ -le 1 })][double]$LrfuTopFraction = 0.9,
     [ValidateSet('mean', 'max')][string]$ScoreAggregation = 'mean',
+    [ValidateRange(0,100)][int]$QueryPeakPercent,
     [string]$DiskPath,
     [ValidateRange(0, 1048576)][int]$DiskMiB = 4096,
     [AllowEmptyCollection()][AllowEmptyString()][string[]]$WorkerArgs = @(),
@@ -130,10 +141,12 @@ if ($Backend -eq 'ninfer') {
 if ($Backend -eq 'polystrata') {
     $capabilities.block_tokens = @{default=32;supported=@(32,64);startup_fixed=$true}
     $capabilities.supported_combinations=@{
-        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;max_devices=1}
+        text=@{architectures=@('qwen35moe','gemma4','inkling2_loop','qwen4exp');kv=@('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0','sk4v4','sk4v2');max_concurrency=8;max_devices=1}
+        sealkv=@{kv=@('sk4v4','sk4v2');backend='cuda';minimum_sm=80;max_concurrency=1;block_tokens=64;recall='layerwise'}
         images=@{residency=@('resident','overlay','cpu');overlay_backend='cuda'}
-        inkling2=@{platform='windows-cuda-or-hip';kv=@('f16','fp8','q8_0');max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
-        mtp=@{drafts=@(0..3);solo=$true;batch=$false;batch_fallback='ordinary_decode'}
+        inkling2=@{platform='windows-cuda-or-hip';dspark_q8=$true;kv=@('f16','fp8','q8_0','q4_0');q4_0=@{backend='cuda';minimum_sm=80;max_concurrency=1;flash=$true};max_concurrency=8;max_retained_sessions=16;max_devices=1;vision=$true;speculative_decoding=$true;batch_mtp=$true}
+        mtp=@{drafts=@(0..3);solo=$true;batch=$true;batch_opt_in=$true;batch_fallback='ordinary_decode';batch_architectures=@('qwen4exp');batch_backend='cuda';batch_kv=@('q8_0','nvfp4');batch_recall='legacy';batch_draft='embedded';batch_mtp_cap=@{auto=0;minimum=1;maximum=8};draft_vocab_architectures=@('qwen4exp')}
+        dflash2=@{solo=$true;batch=$true;max_concurrency=8;drafts=@(1..7);architectures=@('qwen4exp');asset='required_safetensors';kv_formats=@('q8_0');device_backends=@('cuda')}
         dmtp=@{solo=$true;batch=$false;drafts=@(1..7);architectures=@('qwen4exp');asset='hf_safetensors_dir';optional_mtp_gguf=$true}
         storage=@{scope='process';shared_active_idle_quota=$true;ssd_persistence='process'}
         query=@{scorers=@('page-softmax','meanq-cosine');bounded_replay=$true;tool_continuation='resident_pressure'}
@@ -154,11 +167,14 @@ if ($Backend -eq 'ninfer' -and $CheckpointExtraRecomputeTokens -gt 0 -and
     $env:KVMEM_CHECKPOINT_MIN_GAP -and $env:KVMEM_CHECKPOINT_MIN_GAP.Trim() -notin @('', '0')) {
     throw 'CheckpointExtraRecomputeTokens requires KVMEM_CHECKPOINT_MIN_GAP=0'
 }
+if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('QueryPeakPercent')) {
+    throw 'QueryPeakPercent requires PolyStrata'
+}
 if ($Backend -ne 'polystrata' -and $PSBoundParameters.ContainsKey('BlockTokens')) {
     throw '-BlockTokens configures PolyStrata in this launcher'
 }
-if ($Backend -ne 'polystrata' -and @(@('DmtpDir','DmtpWeights','DraftScreen','Leviathan') | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count) {
-    throw '-DmtpDir, -DmtpWeights, -DraftScreen and -Leviathan configure PolyStrata only'
+if ($Backend -ne 'polystrata' -and @(@('DmtpDir','DmtpWeights','DraftScreen','Leviathan','BatchMtpCap','DraftVocabFile') | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count) {
+    throw '-DmtpDir, -DmtpWeights, -DraftScreen, -Leviathan, -BatchMtpCap and -DraftVocabFile configure PolyStrata only'
 }
 if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Reserve')) { $Reserve=2048 }
 if ($Backend -eq 'polystrata' -and !$PSBoundParameters.ContainsKey('Prefill')) { $Prefill=1024 }
@@ -293,6 +309,20 @@ if ($Backend -eq 'ninfer') {
         throw 'ninfer requires 1..8 distinct GPU UUIDs in -Gpu, in stage order'
     }
     $Gpu = $gpuIds -join ','
+    $glimmer = Get-KVMemGlimmerComponents $Model
+    if ($glimmer) {
+        if ($gpuIds.Count -ne 1 -or $TensorParallel) { throw 'Muse Glimmer KVMem requires a single GPU' }
+        if (!$KvType) { $KvType = 'bf16' }
+        if ($KvType -ne 'bf16' -or $FastPrefill) { throw 'Muse Glimmer requires -KvType bf16 with FastPrefill off' }
+        if ($SpeculativeMode -notin @('none','dflash2')) { throw 'Muse Glimmer supports -SpeculativeMode dflash2 or none' }
+        if ($SpeculativeMode -eq 'dflash2' -and !(Test-KVMemGlimmerComponent $glimmer dflash2 MuseGlimmerDFlash2)) {
+            throw 'Muse Glimmer requires an embedded DFlash2 component for dflash2'
+        }
+        if ($Vision -and !(Test-KVMemGlimmerComponent $glimmer vision MuseGlimmerVisionModel)) {
+            throw 'Muse Glimmer requires a compatible vision tower'
+        }
+        if ($Vision -and $VisionResidency -eq 'cpu') { throw 'Muse Glimmer vision requires resident or overlay placement' }
+    }
     if ($StageLayers.Count -and ($gpuIds.Count -lt 2 -or $StageLayers.Count -ne $gpuIds.Count -or
         @($StageLayers | Where-Object { $_ -eq 0 }).Count)) {
         throw 'StageLayers requires one positive layer count per GPU and at least two GPUs'
@@ -358,6 +388,7 @@ if ($Backend -eq 'ninfer') {
     }
     if ($MtpDrafts) { $nativeArgs += @('--spec', $SpeculativeMode, '--draft-tokens', "$MtpDrafts",
         '--ngram-draft-tokens', "$NgramDrafts", '--ngram-min-match', "$NgramMinMatch") }
+    else { $nativeArgs += @('--spec', 'none') }
     if ($AdaptiveMtp) { $nativeArgs += '--adaptive-mtp' }
     if ($FastPrefill) { $nativeArgs += '--fast-prefill-kernel' }
     if ($EmbeddingPlacement -eq 'ram') { $nativeArgs += @('--embedding-residency', 'host') }

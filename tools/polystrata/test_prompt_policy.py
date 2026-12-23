@@ -1,4 +1,5 @@
-"""KVMem forbids middle truncation before changing history, settings or workers."""
+"""KVMem prompt, reasoning history and truncation policies."""
+import copy
 import json
 import os
 from pathlib import Path
@@ -11,9 +12,11 @@ from unittest import mock
 
 SOURCE = Path(os.environ.get("POLYSTRATA_SOURCE", Path(__file__).resolve().parents[2] / "backends/polystrata/terminal"))
 sys.path.insert(0, str(SOURCE))
-from serve import runconfig, server
+from serve import frontend, kvmem, runconfig, server
 from serve.frontend import ChatTemplate
 from serve.kvmem import Prompt
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 
 class PromptPolicy(unittest.TestCase):
@@ -22,6 +25,107 @@ class PromptPolicy(unittest.TestCase):
         self.engine = server.MockEngine(self.tok, "ok", max_context=512)
         self.svc = server.Service(self.engine, self.tok, ChatTemplate(SOURCE / "serve/chat_template.jinja"))
         self.addCleanup(self.svc.drop_embeddings)
+
+    def test_working_set_exact_spans_and_continuation(self):
+        self.engine.info = {"kvmem": 1, "pin_repair": 1}
+        turns = [("user", "look at demo.py"), ("assistant", "read"), ("tool", "port=10870"),
+                 ("assistant", "done"), ("user", "Which port?")]
+        messages = [dict(role=role, content=body) for role, body in turns]
+        messages[1]["tool_calls"] = [{"function": {"name": "read", "arguments": '{"path":"demo.py"}'}}]
+        text = "".join(f"<|im_start|>{role}\n{body}<|im_end|>\n" for role, body in turns)
+        ids = Prompt(self.tok.encode(text + "<|im_start|>assistant\n", parse_special=True), (0, 0), "alice")
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 20})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertEqual(self.tok.decode(ids[b:e]), "<|im_start|>tool\nport=10870<|im_end|>")
+        self.assertEqual(ids[b:e].kvmem_working_set, ((0, e-b),))
+        self.assertFalse(ids[b+1:].kvmem_working_set)
+        self.engine.turn_ids = set()
+        for continuation in (False, True):
+            key = server.StrataEngine.turn_key(self.engine, ids + [1], continuation=continuation)
+            self.assertIn(f" working_set=200000/-/{b}:{e}", key)
+            self.assertNotIn("tool_result=1", key)
+            self.assertNotIn(" pin_repair=", key)
+        custom = kvmem.WorkingSet(self.tok, {"read_steps": 20, "cap_tokens": 8192, "ratio_ppm": 312500})
+        custom.attach(ids, messages)
+        self.assertEqual(ids[b:e].kvmem_pin_limits, (312500, 8192))
+        self.assertIn(f" working_set=312500/8192/{b}:{e}", server.StrataEngine.turn_key(self.engine, ids + [2]))
+        # A same-size history rewrite or unmatched markers must clear the old plan.
+        messages[1]["tool_calls"][0]["function"]["name"] = "noop"
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        pins.attach(ids, messages[:-2])
+        self.assertFalse(ids.kvmem_working_set)
+
+    def test_pin_repair_only_for_an_external_tool_return(self):
+        self.engine.info = {"kvmem": 1, "pin_repair": 1}
+        self.engine.turn_ids = set()
+        messages = [{"role": "assistant", "tool_calls": [
+            {"function": {"name": "read", "arguments": {"path": "test.py"}}}]},
+            {"role": "tool"}, {"role": "assistant"}, {"role": "tool"}]
+        text = "".join(f"<|im_start|>{m['role']}\nentry<|im_end|>\n" for m in messages)
+        ids = Prompt(self.tok.encode(text, parse_special=True), (0, 0))
+        kvmem.WorkingSet(self.tok, {"read_steps": 20}).attach(ids, messages)
+
+        def key(prompt, **kwargs):
+            return server.StrataEngine.turn_key(self.engine, prompt, **kwargs)
+
+        self.assertIn(" pin_repair=1", key(ids + [2]))
+        self.assertNotIn(" pin_repair=", key(ids[:-1]))
+        self.assertNotIn(" pin_repair=", key(ids, continuation=True))
+        self.assertNotIn(" pin_repair=", key(ids, prefill_resume=True))
+        ids.kvmem_query = (1, 2)
+        self.assertNotIn(" pin_repair=", key(ids))
+        ids.kvmem_query = (0, 0)
+        del self.engine.info["pin_repair"]
+        self.assertNotIn(" pin_repair=", key(ids))
+        self.assertIn(" working_set=", key(ids))
+
+    def test_working_set_reads_wait_until_history_and_preserve_parallel_order(self):
+        calls = [{"function": {"name": name, "arguments": {"file_path": "demo.py"}}}
+                 for name in ("noop", "read")]
+        messages = [{"role": "assistant", "tool_calls": calls}, {"role": "tool"}, {"role": "tool"}]
+        text = "<|im_start|>assistant\ncalls<|im_end|>\n<|im_start|>tool\nfirst<|im_end|>\n<|im_start|>tool\nsecond<|im_end|>\n"
+        ids = Prompt(self.tok.encode(text, parse_special=True), (0, 0))
+        pins = kvmem.WorkingSet(self.tok, {"read_steps": 2})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+        tail = self.tok.encode("<|im_start|>assistant\n<parameter=command>sed -i test</parameter><|im_end|>\n",
+                               parse_special=True)
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        (b, e), = ids.kvmem_working_set
+        self.assertIn("second", self.tok.decode(ids[b:e]))
+        ids += tail
+        messages.append({"role": "assistant"})
+        pins.attach(ids, messages)
+        self.assertFalse(ids.kvmem_working_set)
+
+
+    def test_startup_and_model_switch_use_the_same_chat_template(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "run.json"
+            custom = root / "custom template.jinja"
+            custom.write_text("custom {{ messages|length }}", encoding="utf-8")
+            default = root / "chat_template.jinja"
+            default.write_text("default {{ messages|length }}", encoding="utf-8")
+            for override, expected in ((True, custom), (False, default)):
+                cfg = {"tokenizer": str(root)}
+                if override:
+                    cfg["kvmem_chat_template"] = str(custom)
+                config.write_text(json.dumps(cfg), encoding="utf-8")
+                with self.subTest(override=override), mock.patch.object(server, "Server"), \
+                        mock.patch.object(server, "Service", side_effect=StopIteration) as service:
+                    # Stop as soon as startup hands the real parsed template to Service.
+                    with self.assertRaises(StopIteration):
+                        server._main(["--engine", "mock", "--config", str(config)])
+                    initial = service.call_args.args[2]
+                    self.assertEqual(initial.source, expected.read_text(encoding="utf-8"))
+                    with mock.patch.object(server, "load_tokenizer", return_value=self.tok):
+                        switched = self.svc.model_config({"id": "next", "config": str(config)})[3]
+                    self.assertEqual(switched.source, initial.source)
 
     def test_startup_settings_reject_even_lazy_kvmem(self):
         for lazy in (False, True):
@@ -130,6 +234,101 @@ class PromptPolicy(unittest.TestCase):
                     server.model_settings(server.run_config(path))
 
 
+class SingleTurnQuery(unittest.TestCase):
+    def setUp(self):
+        self.tok = server.ByteTokenizer()
+        self.engine = server.MockEngine(self.tok, "ok", max_context=4096)
+        self.engine.info = dict(kvmem=1, recall_strategy="layerwise", kvmem_budget=512,
+                                kvmem_reserve=192, kvmem_block_tokens=32, kvmem_sink_tokens=32,
+                                max_evaluation_tokens=128)
+        self.svc = server.Service(self.engine, self.tok, ChatTemplate(SOURCE / "serve/chat_template.jinja"))
+        self.addCleanup(self.svc.drop_embeddings)
+
+    def prepare(self, text, *, prefix=(), role="user", **options):
+        messages = [*prefix, {"role": role, "content": text}]
+        req = {"prompt_cache_key": "doc", **options}
+        ids, _, _ = self.svc.prepare(messages, None, {"enable_thinking": False}, 32, req=req)
+        return ids
+
+    def query(self, ids):
+        return self.tok.decode(ids[slice(*ids.kvmem_query)])
+
+    def test_only_metadata_changes_and_explicit_query_wins(self):
+        text = "x" * 900 + "\n\n请按顺序列出全部编号。"
+        auto = self.prepare(text)
+        whole = self.prepare(text, kvmem_query=dict(message=0, start=0, end=len(text)))
+        self.assertEqual(self.query(whole), text)
+        self.assertEqual(self.query(auto), "请按顺序列出全部编号。")
+        self.assertEqual(auto, whole)
+        self.assertEqual(auto.kvmem_owner, "doc")
+        self.assertEqual(auto.kvmem_canonical_end, whole.kvmem_canonical_end)
+        self.assertEqual(auto.kvmem_user_anchor_spans, whole.kvmem_user_anchor_spans)
+        forced = self.prepare(text, kvmem_query={"tokens": [800, 807]})
+        self.assertEqual(forced.kvmem_query, (800, 807))
+        self.assertEqual(forced, auto)
+
+    def test_task_boundaries_after_system_prefix(self):
+        for separator, task in [("\n", "Who signed it?"), ("\n", "第几页？"),
+                                ("\r\n", "Question: where?\r\nAnswer in JSON."),
+                                ("\n", "问题：谁负责？\n只输出人名。"),
+                                ("\r\n \r\n", "List the IDs.\nUse commas.")]:
+            with self.subTest(task=task):
+                text = "x" * 900 + separator + task
+                ids = self.prepare(text, prefix=[{"role": "system", "content": "Be concise."}])
+                self.assertEqual(self.query(ids), task)
+
+    def test_aligned_fallback_accounts_for_the_template_and_rolling_page(self):
+        ids = self.prepare("x" * 900)
+        begin, end = ids.kvmem_query
+        self.assertGreaterEqual(begin, 512)
+        self.assertEqual(begin % 32, 0)
+        self.assertLess(end, len(ids))
+        self.assertLessEqual(len(ids) - begin, 128)
+        self.assertGreater(len(ids) - begin + 32, 128)
+        self.engine.info["kvmem_sink_tokens"] = 448
+        ids = self.prepare("x" * 900)
+        begin, end = ids.kvmem_query
+        self.assertEqual((end - 1) // 32, begin // 32)
+        self.engine.info["max_evaluation_tokens"] = 16
+        self.assertEqual(self.query(self.prepare("x" * 900)), "x" * 900)
+
+    def test_keep_bpe_token_straddling_task_and_partial_utf8_at_tile_start(self):
+        # The first byte in the tile completes a character from an earlier page.
+        pieces = {0: b"x", 1: b"\x80", 2: b"\n\nWhat", 3: b"?"}
+        tok = mock.Mock()
+        tok.token_bytes.side_effect = pieces.__getitem__
+        ids = Prompt([0] * 896 + [1] + [0] * 95 + [2, 3] + [0] * 30, (6, 994))
+        kvmem.single_turn_query(tok, ids, self.engine.info)
+        self.assertEqual(ids.kvmem_query, (992, 994))
+        self.assertEqual(tok.token_bytes.call_count, 98)
+        tok.encode.assert_not_called()
+
+    def test_reasoning_wrap_cannot_extend_the_projection_past_the_worker_limit(self):
+        text = "x" * 900 + "\n\nWho?"
+        original = self.prepare(text)
+        begin, end = original.kvmem_query
+        room = begin // 32 * 32 + 128 - len(original)
+        at_limit = original + [42] * room
+        self.assertEqual(at_limit.kvmem_query, (begin, end))
+        continuation = at_limit + [42]
+        self.assertEqual(continuation.kvmem_query, (0, 0))
+        self.assertEqual(continuation.kvmem_owner, original.kvmem_owner)
+        self.assertIsNone(continuation.kvmem_query_limit)
+        self.assertEqual(original.kvmem_query, (begin, end))
+        explicit = self.prepare(text, kvmem_query={"tokens": [begin, end]})
+        self.assertEqual((explicit + [42] * (room + 1)).kvmem_query, (begin, end))
+
+    def test_short_multiturn_tool_and_legacy_are_unchanged(self):
+        short = "x" * 550 + "\n\nWho?"
+        self.assertEqual(self.query(self.prepare(short)), short)
+        text = "x" * 900 + "\n\nWho?"
+        prior = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}]
+        self.assertEqual(self.query(self.prepare(text, prefix=prior)), text)
+        self.assertEqual(self.prepare(text, prefix=prior, role="tool").kvmem_query, (0, 0))
+        self.engine.info["recall_strategy"] = "legacy"
+        self.assertEqual(self.query(self.prepare(text)), text)
+
+
 class PromptPolicyHTTP(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="poly-prompt-policy-")
@@ -154,6 +353,24 @@ class PromptPolicyHTTP(unittest.TestCase):
             response = error
         with response:
             return response.code, json.load(response)
+
+    def test_single_turn_task_reaches_engine_without_client_hint(self):
+        self.engine.max_context = 4096
+        self.engine.info.update(recall_strategy="layerwise", kvmem_budget=512, kvmem_reserve=192,
+                                kvmem_block_tokens=32, kvmem_sink_tokens=32, max_evaluation_tokens=128)
+        text = "x" * 900 + "\n\nList all names."
+        messages = [{"role": "user", "content": text}]
+        for path, request in (
+            ("/v1/chat/completions", {"messages": messages, "max_tokens": 32}),
+            ("/v1/messages", {"messages": messages, "max_tokens": 32}),
+            ("/v1/responses", {"input": text, "store": False, "max_output_tokens": 32}),
+        ):
+            with self.subTest(path=path), mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as run:
+                status, response = self.request(path, request)
+                self.assertEqual(status, 200, response)
+                ids = run.call_args.args[0]
+                self.assertIn(text, self.engine.tok.decode(ids))
+                self.assertEqual(self.engine.tok.decode(ids[slice(*ids.kvmem_query)]), "List all names.")
 
     def test_config_rejection_does_not_write_config_or_backup(self):
         for args in ([], ["--kvmem-budget", "128"]):
@@ -182,6 +399,96 @@ class PromptPolicyHTTP(unittest.TestCase):
                 self.assertEqual(status, 400, body)
                 self.assertIn("truncate_middle", body["error"]["message"])
                 generate.assert_not_called()
+
+
+class Qwen4History(unittest.TestCase):
+    def setUp(self):
+        self.tok = server.ByteTokenizer()
+        engine = server.MockEngine(self.tok, "ok", max_context=131072)
+        engine.info = {"kvmem": 1}
+        template = frontend.ChatTemplate(SOURCE / "serve/fixtures/qwen4_template.jinja")
+        self.svc = server.Service(engine, self.tok, template)
+        self.addCleanup(self.svc.drop_embeddings)
+        self.svc.client_reasoning_history = True
+        self.svc.preserve_thinking = False
+        self.messages = [
+            dict(role="user", content="Keep <think>user sample</think> literal."),
+            dict(role="assistant", content="Visible answer", reasoning_content="PAST-THOUGHT " * 512),
+            dict(role="user", content="Read the report and return its status."),
+            dict(role="assistant", content="", reasoning_content="TOOL-THOUGHT",
+                 tool_calls=[dict(id="call_a", type="function",
+                                  function=dict(name="read", arguments='{"path":"answer.txt"}'))]),
+            dict(role="tool", tool_call_id="call_a", content="PASSED <think>tool sample</think>"),
+        ]
+
+    def prepare(self, messages, **kwargs):
+        request = dict(messages=messages, chat_template_kwargs=kwargs)
+        args = frontend.openai_to_messages(request)
+        original = copy.deepcopy(args)
+        ids, thinking, _ = self.svc.prepare(*args, 128, req=request)
+        self.assertEqual(args, original)
+        self.assertEqual(ids, self.svc.encode_prompt(*args, store=False))
+        self.assertEqual(self.tok.decode(ids), self.svc.render_prompt(*args))
+        return ids, thinking
+
+    def test_tool_step_and_next_user_match_clean_input(self):
+        for extra in ([], [dict(role="user", content="Now add 17 and 26.")]):
+            messages = self.messages + extra
+            clean = copy.deepcopy(messages)
+            for msg in clean:
+                msg.pop("reasoning_content", None)
+            ids, thinking = self.prepare(messages)
+            expected, _ = self.prepare(clean)
+            self.assertTrue(thinking)
+            self.assertEqual(ids, expected)
+            self.assertEqual(ids.kvmem_query, expected.kvmem_query)
+            self.assertEqual(ids.kvmem_canonical_end, expected.kvmem_canonical_end)
+            self.assertEqual(ids.kvmem_user_anchor_spans, expected.kvmem_user_anchor_spans)
+            text = self.tok.decode(ids)
+            for value in ("Visible answer", "user sample", "answer.txt", "PASSED", "tool sample"):
+                self.assertIn(value, text)
+            if extra:
+                a, b = ids.kvmem_query
+                self.assertEqual(self.tok.decode(ids[a:b]), extra[0]["content"])
+            else:
+                self.assertEqual(ids.kvmem_query, (0, 0))
+
+    def test_request_override_is_local_and_independent_of_new_thinking(self):
+        for default in (False, True):
+            self.svc.preserve_thinking = default
+            for setting in (True, False, None):
+                options = {} if setting is None else {"preserve_thinking": setting}
+                ids, thinking = self.prepare(self.messages, **options)
+                self.assertTrue(thinking)
+                for value in ("PAST-THOUGHT", "TOOL-THOUGHT"):
+                    self.assertEqual(value in self.tok.decode(ids), default if setting is None else setting)
+        ids, thinking = self.prepare(self.messages, preserve_thinking=False, enable_thinking=False)
+        self.assertFalse(thinking)
+        self.assertNotIn("TOOL-THOUGHT", self.tok.decode(ids))
+
+    def test_missing_kwarg_cannot_reenable_template_or_restoration(self):
+        self.svc.client_reasoning_history = False
+        with mock.patch.object(self.svc, "_restore_reasoning_and_digest", side_effect=AssertionError):
+            ids, _ = self.prepare(self.messages)
+        self.assertNotIn("THOUGHT", self.tok.decode(ids))
+
+    def test_only_remove_leading_inline_assistant_thinking(self):
+        self.messages[1].pop("reasoning_content")
+        self.messages[1]["content"] = "  <think>INLINE</think> <think>INLINE2</think>Shown <think>literal</think>"
+        ids, _ = self.prepare(self.messages)
+        self.assertNotIn("INLINE", self.tok.decode(ids))
+        self.assertIn("Shown <think>literal</think>", self.tok.decode(ids))
+        ids, _ = self.prepare(self.messages, preserve_thinking=True)
+        self.assertIn("INLINE", self.tok.decode(ids))
+
+    def test_other_architectures_and_unmanaged_frontend_are_unchanged(self):
+        for qwen4, managed, info in ((False, True, {"kvmem": 1}), (True, False, {})):
+            self.svc.qwen4 = qwen4
+            self.svc.client_reasoning_history = managed
+            self.svc.engine.info = info
+            messages, kwargs = kvmem.prompt_history(self.svc, self.messages, {})
+            self.assertIs(messages, self.messages)
+            self.assertEqual(kwargs, {})
 
 
 if __name__ == "__main__":

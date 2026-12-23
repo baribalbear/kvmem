@@ -146,6 +146,21 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(ValueError): validate(['--elastic-experts'],backend)
             with self.assertRaises(ValueError): validate(['--elastic-headroom-mib','512'],backend)
 
+    def test_polystrata_draft_controls(self):
+        def validate(**options):
+            params = dict(Backend='polystrata', SpeculativeMode='mtp', Concurrency=4, KvType='nvfp4')
+            params.update(options)
+            return console.normalize({'schema_version': 1, 'parameters': params}, ['polystrata', 'ninfer'])['parameters']
+        for cap in (0, 2, 4):
+            self.assertEqual(validate(BatchMtpCap=cap)['BatchMtpCap'], cap)
+        self.assertEqual(validate(DraftVocabFile='en-cjk')['DraftVocabFile'], 'en-cjk')
+        for invalid in ({'BatchMtpCap': 5}, {'BatchMtpCap': True}, {'BatchMtpCap': -1},
+                        {'BatchMtpCap': 0, 'Concurrency': 1}, {'BatchMtpCap': 1, 'DraftModel': 'external.gguf'},
+                        {'DraftVocabFile': 'en-cjk', 'Backend': 'ninfer'}, {'DraftVocabFile': 'missing-vocab.bin'},
+                        {'DraftVocabFile': 'en-cjk', 'SpeculativeMode': 'none'}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate(**invalid)
+
     def test_inkling_polystrata_preset_native_options(self):
         def validate(args, backend='polystrata'):
             config = {'schema_version': 1, 'parameters': {'Backend': backend, 'WorkerArgs': args}}
@@ -319,6 +334,41 @@ class ConsoleTests(unittest.TestCase):
         self.controller.active_plan['resolved_scoring'] = dict(planned, graph_alpha=.5)
         self.assertTrue(self.controller.status()['scoring_mismatch'])
 
+    def test_polystrata_layerwise_confirmation_needs_native_and_frontend_reports(self):
+        from launcher.recall import pin_settings
+        planned = self.controller.scoring_from_argv(['worker', '--kvmem-recall-strategy', 'layerwise',
+            '--kvmem-layerwise-query-scorer', 'qsa_indexer', '--kvmem-layerwise-prefill-scorer', 'indexer_raw',
+            '--kvmem-layerwise-indexer-half-life', '4096', '--kvmem-layerwise-mtp-history', 'first-layer',
+            '--kvmem-query-peak-percent', '25'])
+        planned.update(pin_settings(dict(PinEditSteps=20)))
+        self.controller.active = self.config
+        self.controller.active_plan = {'resolved_scoring': planned}
+        self.controller.log_path.write_text(
+            'INFO backend=polystrata recall_strategy=layerwise current_layer_q=1 query_replay=0 '
+            'activation_ram_bytes=268435456 activation_disk_bytes=0 staging_bytes=16777216 '
+            'metadata_bytes=268435456 activation_metadata_bytes=134217728\n', encoding='utf-8')
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('INFO backend=polystrata recall_strategy=layerwise layerwise_query_scorer=qsa_indexer '
+                         'layerwise_prefill_scorer=indexer_raw layerwise_indexer_half_life=4096 mtp_history=first-layer\n')
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_RECALL pins_enabled=0\n')
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_RECALL pins_enabled=1 pin_edit_steps=20 pin_reread_steps=0 '
+                         'pin_read_steps=0 pin_ratio_ppm=200000 pin_cap=unlimited\n')
+        self.assertFalse(self.controller.status()['scoring_confirmed'])
+        with self.controller.log_path.open('a', encoding='utf-8') as stream:
+            stream.write('KVMEM_QUERY_AGGREGATION mode=quota peak_percent=25\n')
+        status = self.controller.status()
+        self.assertEqual(status['effective_scoring']['query_peak_percent'], 25)
+        self.assertTrue(status['scoring_confirmed'])
+        self.controller.active_plan['resolved_scoring'] = dict(planned, query_peak_percent=50)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+        self.controller.active_plan['resolved_scoring'] = dict(planned, indexer_half_life=0)
+        self.assertTrue(self.controller.status()['scoring_mismatch'])
+
     def test_layerwise_omitted_limits_wait_for_complete_native_report(self):
         planned=self.controller.scoring_from_argv(['worker','--kvmem-recall-strategy','layerwise'])
         self.controller.active=self.config
@@ -437,12 +487,12 @@ class ConsoleTests(unittest.TestCase):
         for level in ('minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
             with self.subTest(level=level):
                 self.assertEqual(console.normalize({'schema_version':1,'parameters':{**value['parameters'],'ThinkingMode':'on','ReasoningEffort':level}},['polystrata'])['parameters']['ReasoningEffort'],level)
-        for kv in ('f16','q8_0','int8','int8k','fp8'):
+        for kv in ('f16','q8_0','int8','int8k','fp8','nvfp4','q4_0'):
             with self.subTest(kv=kv):
                 parameters={**value['parameters'],'KvType':kv,'SpeculativeMode':'none','DraftTokens':0}
                 self.assertEqual(console.normalize({'schema_version':1,'parameters':parameters},['polystrata'])['parameters']['KvType'],kv)
         for invalid in ({'DraftTokens':4},{'DraftModel':'draft.gguf'},{'DraftPolicy':'unknown'},
-                        {'KvType':'q4_0'},{'Gpu':'GPU-12345678,GPU-87654321'},
+                        {'KvType':'q5_0'},{'KvType':'k8v4'},{'Gpu':'GPU-12345678,GPU-87654321'},
                         {'ReasoningEffort':'invalid_level'},{'ThinkingMode':'on','ReasoningEffort':'none'}):
             with self.subTest(invalid=invalid),self.assertRaises(ValueError):
                 console.normalize({'schema_version':1,'parameters':{**value['parameters'],**invalid}},['polystrata'])
@@ -875,6 +925,48 @@ class ConsoleTests(unittest.TestCase):
         ):
             with self.subTest(backend=backend, args=args), self.assertRaises(ValueError):
                 normalize(backend, args)
+
+    def test_reasoning_summary_is_llamacpp_only(self):
+        def normalize(backend, args):
+            return console.normalize({'schema_version': 1, 'parameters': {
+                'Backend': backend, 'WorkerArgs': args}}, ['llamacpp', 'polystrata', 'ninfer'])
+
+        flag = '--reasoning-summary'
+        for value in ('on', 'off'):
+            args = [flag, value]
+            self.assertEqual(normalize('llamacpp', args)['parameters']['WorkerArgs'], args)
+        for args in ([flag], [flag, '0'], [flag, 'auto'], [flag, 'on', flag, 'off']):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                normalize('llamacpp', args)
+        for backend in ('polystrata', 'ninfer'):
+            with self.subTest(backend=backend), self.assertRaises(ValueError):
+                normalize(backend, [flag, 'off'])
+
+    def test_polystrata_expert_profile_is_a_single_file_argument(self):
+        flag = '--expert-profile'
+        root = Path(self.tmp.name)
+
+        def normalize(args, backend='polystrata'):
+            return console.normalize({
+                'schema_version': 1, 'parameters': {'Backend': backend, 'WorkerArgs': args},
+            }, ['polystrata', 'llamacpp', 'ninfer'], path_root=root)['parameters']['WorkerArgs']
+
+        profile = root / '专家 counts & cache.bin'
+        args = ['--ram-experts-mib', '-1', flag, profile.name, '--threads', '8']
+        expected = [*args[:3], str(profile.resolve()), *args[4:]]
+        self.assertEqual(normalize(args), expected)
+        self.assertFalse(profile.exists())
+        self.assertEqual(args[3], profile.name)
+        profile.touch()
+        self.assertEqual(normalize(expected), expected)
+        for invalid in ([flag], [flag, ''], [flag, '  '], [flag, '--threads'], [flag, ' --port'],
+                        [flag, 'a\0b'], [flag, 'a\nb'], [flag, 'a\rb'], [flag, str(root)],
+                        [flag, 'x.bin', flag, 'y.bin'], ['--expert-profile-out', 'x.bin']):
+            with self.subTest(args=invalid), self.assertRaises(ValueError):
+                normalize(invalid)
+        for backend in ('llamacpp', 'ninfer'):
+            with self.subTest(backend=backend), self.assertRaises(ValueError):
+                normalize([flag, 'x.bin'], backend)
 
     def test_rejects_command_injection_and_common_native_conflicts(self):
         for key, value in [('WorkerArgs', ['--port', '80']), ('WorkerArgs', ['--threads', '$(calc)']),
@@ -1473,11 +1565,12 @@ class ConsoleTests(unittest.TestCase):
             self.assertFalse(console.matching_console(port, console.ROOT, self.tmp.name,
                                                      profiles_root=Path(self.tmp.name) / 'other-profiles'))
             with patch.object(console.sys, 'argv', ['local-console.py', '--port', str(port),
-                              '--state-dir', self.tmp.name, '--profiles-root', str(self.controller.profiles_root), '--open-browser']), \
+                              '--state-dir', self.tmp.name, '--profiles-root', str(self.controller.profiles_root),
+                              '--open-browser', '--language', 'zh-CN']), \
                  patch.object(console, 'open_console_browser') as browser, \
                  patch.object(console, 'gpu_inventory') as inventory:
                 console.main()
-                browser.assert_called_once_with(f'http://127.0.0.1:{port}/monitor/')
+                browser.assert_called_once_with(f'http://127.0.0.1:{port}/monitor/?lang=zh-CN')
                 inventory.assert_not_called()
             self.assertIsNone(self.controller.process)
             with patch.object(console.sys, 'argv', ['local-console.py', '--port', str(port),
@@ -1545,7 +1638,7 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in factory.call_args_list], [('192.0.2.8', 18199), (host, 18198)])
             expected = '127.0.0.1' if host == '0.0.0.0' else host
             thread.assert_called_once_with(target=console.open_console_browser,
-                                           args=(f'http://{expected}:18198/monitor/',), daemon=True)
+                                           args=(f'http://{expected}:18198/monitor/?lang=zh-CN',), daemon=True)
             self.assertEqual(server.control.draft()['parameters']['ListenHost'], '127.0.0.1')
             self.assertEqual(server.control.port, 18198)
 
@@ -1623,7 +1716,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual([call.args for call in prompt.call_args_list], [(18199, 'zh-CN'), (18198, 'zh-CN')])
         self.assertEqual(server.control.port, 18197)
         thread.assert_called_once_with(target=console.open_console_browser,
-                                       args=('http://127.0.0.1:18197/monitor/',), daemon=True)
+                                       args=('http://127.0.0.1:18197/monitor/?lang=zh-CN',), daemon=True)
         server.server_close.assert_called_once()
 
     def test_english_port_prompt_and_startup_instructions(self):

@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from console_hardware import amd_gpu_inventory
+from .recall import SEALKV_FORMATS, validate_recall, PIN_FLAGS, pin_args, pin_settings
 
 
 def hip_ordinal(uuid):
@@ -124,10 +125,13 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if 'VisionResidency' not in supplied:
             p['VisionResidency'] = 'cpu'
         p.setdefault('VisionTokens', 1024)
-        if p['VisionResidency'] not in ('resident', 'cpu'):
-            raise ValueError('PolyStrata VisionResidency must be resident or cpu')
+        if p['VisionResidency'] not in ('resident', 'cpu', 'overlay'):
+            raise ValueError('PolyStrata VisionResidency must be resident, overlay or cpu')
         if not 64 <= p['VisionTokens'] <= 16384:
             raise ValueError('VisionTokens must be in [64,16384]')
+    layerwise = p.get('RecallStrategy') == 'layerwise'
+    if layerwise and 'DiskMiB' not in supplied:
+        p['DiskMiB'] = 0
     p.setdefault('DiskMiB', 4096)
     if not 0 <= p['DiskMiB'] <= 1048576:
         raise ValueError('DiskMiB must be in [0,1048576]')
@@ -142,17 +146,34 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         raise ValueError('MaxTokens must be in [0,Context]')
     if not 0 <= p.get('ThinkingBudget', 0) <= p['Context']:
         raise ValueError('ThinkingBudget must be in [0,Context]')
-    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k'):
-        raise ValueError('PolyStrata KV formats are f16, q8_0, int8 or int8k')
+    if p.get('SpeculativeMode') == 'dflash2':
+        raise ValueError('Qwen4 DFlash2 requires CUDA. The Linux console launches PolyStrata on HIP.')
+    if 'BatchMtpCap' in p:
+        raise ValueError('BatchMtpCap requires Qwen4 on CUDA. The Linux console launches PolyStrata on HIP.')
+    if p.get('KvType') == 'q4_0':
+        raise ValueError('Inkling Q4_0 KV requires Windows CUDA SM80+. The Linux console launches PolyStrata on HIP.')
+    if p.get('KvType') == 'nvfp4':
+        raise ValueError('NVFP4 KV requires Qwen4 on CUDA SM80+. The Linux console launches PolyStrata on HIP.')
+    seal = p.get('KvType') in SEALKV_FORMATS
+    if seal:
+        validate_recall(p)
+    if p.get('KvType', 'q8_0') not in ('f16', 'q8_0', 'int8', 'int8k', *SEALKV_FORMATS):
+        raise ValueError('PolyStrata KV formats are f16, q8_0, int8, int8k or SealKV on CUDA')
     tokens = token_settings('polystrata', p, p.get('BlockTokens', 32))
     p.update(tokens['effective'])
     _speculative(p, supplied)
     if not p.get('Gpu'):
-        raise ValueError('Select one AMD GPU UUID for PolyStrata')
+        raise ValueError('Select one CUDA GPU UUID for PolyStrata Layerwise' if layerwise
+                         else 'Select one AMD GPU UUID for PolyStrata')
     gpu_ids = p['Gpu'].split(',')
     if len(gpu_ids) != 1 or not gpu_ids[0]:
         raise ValueError('PolyStrata currently supports one GPU')
-    ordinal = hip_ordinal(gpu_ids[0])
+    cuda = layerwise and bool(re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', gpu_ids[0]))
+    if layerwise and not cuda:
+        raise ValueError('PolyStrata Layerwise requires one NVIDIA CUDA GPU')
+    if p.get('VisionResidency') == 'overlay' and (not cuda or not p.get('Vision')):
+        raise ValueError('PolyStrata GPU Overlay requires Vision and a single CUDA GPU')
+    ordinal = None if cuda else hip_ordinal(gpu_ids[0])
     suffix = '.exe' if platform == 'windows' else ''
     p['Worker'] = _existing_file(p['Worker'] or str(root / 'workers' / 'polystrata' / ('strata-poly' + suffix)),
                                  'Worker')
@@ -193,7 +214,7 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if p.get('Vision'):
         p['VisionWorker'] = _existing_file(
             p.get('VisionWorker') or str(Path(p['Worker']).parent / (
-                ('strata-vision-hip' if p['VisionResidency'] == 'resident' else 'strata-vision') + suffix)), 'VisionWorker')
+                ('strata-vision-hip' if not cuda and p['VisionResidency'] == 'resident' else 'strata-vision') + suffix)), 'VisionWorker')
         if os.name != 'nt' and not os.access(p['VisionWorker'], os.X_OK):
             raise ValueError('VisionWorker is not executable')
         projector = _projector(p['Model'], p.get('Mmproj'))
@@ -201,10 +222,12 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
             raise ValueError('Mmproj must be a GGUF file')
         p['Mmproj'] = _existing_file(projector, 'Mmproj')
     argv = [p['Python'], frontend, '--source', p['PolystrataSource'], '--worker', p['Worker'],
-            '--model', p['Model'], '--backend', 'hip', '--gpu', str(ordinal),
+            '--model', p['Model'], '--backend', 'cuda' if cuda else 'hip', '--gpu', gpu_ids[0] if cuda else str(ordinal),
             '--kvmem-block-tokens', str(tokens['block_tokens']),
-            '--thinking-mode', p['ThinkingMode'],
-            '--preserve-thinking' if p.get('PreserveThinking', True) else '--no-preserve-thinking']
+            '--thinking-mode', p['ThinkingMode']]
+    # Let the frontend select the model-specific default from the GGUF header.
+    if 'PreserveThinking' in supplied:
+        argv.append('--preserve-thinking' if supplied['PreserveThinking'] else '--no-preserve-thinking')
 
     def pair(flag, value):
         argv.extend((flag, str(value)))
@@ -228,14 +251,16 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
         if not (p['ThinkingMode'] == 'off' and p['ReasoningEffort'] != 'none'):
             pair('--reasoning-effort', 'high' if p['ReasoningEffort'] == 'xhigh' else p['ReasoningEffort'])
     pair('--mtp-drafts', p['MtpDrafts'])
-    if p.get('SpeculativeMode') == 'dmtp':
-        pair('--draft-method', 'dmtp')
+    if layerwise or p.get('SpeculativeMode') == 'dmtp':
+        pair('--draft-method', p['SpeculativeMode'])
     if p.get('DraftModel'):
         pair('--draft-model', p['DraftModel'])
     if p.get('DmtpDir'):
         pair('--dmtp-dir', p['DmtpDir'])
     if p.get('DmtpWeights') and p['DmtpWeights'] != 'auto':
         pair('--dmtp-weights', p['DmtpWeights'])
+    if p.get('DraftVocabFile'):
+        pair('--draft-vocab-file', p['DraftVocabFile'])
     if p.get('DraftScreen'):
         argv.append('--draft-screen')
     if p.get('Leviathan'):
@@ -248,19 +273,32 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if p.get('Vision'):
         pair('--vision-worker', p['VisionWorker'])
         pair('--mmproj', p['Mmproj'])
-        pair('--vision-device', 'gpu' if p['VisionResidency'] == 'resident' else 'cpu')
+        pair('--vision-device', 'cpu' if p['VisionResidency'] == 'cpu' else 'gpu')
+        if p['VisionResidency'] == 'overlay':
+            argv.append('--vision-elastic')
         pair('--vision-tokens', p['VisionTokens'])
     scoring_input = dict(supplied)
     if 'QueryReplayMaxTokens' not in scoring_input and 'ReplayMaxTokens' in scoring_input:
         scoring_input['QueryReplayMaxTokens'] = scoring_input['ReplayMaxTokens']
-    scoring_native = scoring_args(scoring_input)
+    from .recall import query_peak_percent
+    p['QueryPeakPercent'] = query_peak_percent(scoring_input)
+    scoring_native = scoring_args(scoring_input) + [
+        '--kvmem-query-peak-percent', str(p['QueryPeakPercent'])]
     scoring = _scoring_flags(scoring_native)
-    argv += scoring
+    argv += scoring + pin_args(supplied)
     native_argv = [p['Worker'], '--model', p['Model'], '--max-context', str(p['Context']),
                    '--prompt-batch', str(p['Prefill']), '--kvmem-budget', str(p['Budget']),
                    '--kvmem-block-tokens', str(tokens['block_tokens'])] + scoring_native
+    if layerwise:
+        native_argv += ['--window', str(1 + p['MtpDrafts']), '--lookup', '0',
+                        '--kvmem-mtp' if p['MtpDrafts'] else '--no-draft']
+    if seal:
+        native_argv += ['--kv', p['KvType'], '--kv-whole', '--no-graphs']
     if p.get('CacheMinTokens'):
         native_argv += ['--kvmem-cache-min-tokens', str(p['CacheMinTokens'])]
+    if p.get('DraftVocabFile'):
+        vocab = source / 'terminal/data/draft_vocab.bin' if p['DraftVocabFile'] == 'en-cjk' else p['DraftVocabFile']
+        native_argv += ['--draft-vocab-file', _existing_file(str(vocab), 'DraftVocabFile')]
     worker_args = p.get('WorkerArgs') or []
     if worker_args:
         argv.append('--')
@@ -271,15 +309,20 @@ def build_polystrata_plan(supplied, root, platform, reveal_secrets, capability):
     if platform == 'linux':
         libraries = [Path(p['Worker']).parent, root / 'lib']
         environment['LD_LIBRARY_PATH'] = ':'.join(dict.fromkeys(str(x) for x in libraries if x.is_dir()))
+    resolved = scoring_settings(scoring_native)
+    if layerwise:
+        resolved['block_tokens'] = tokens['block_tokens']
+    if PIN_FLAGS.keys() & supplied.keys():
+        resolved.update(pin_settings(supplied))
     safe_supplied, safe_effective = copy.deepcopy(supplied), copy.deepcopy(p)
     for safe in (safe_supplied, safe_effective):
         safe.pop('ApiKey', None)
     return dict(schema_version=1, launch_contract_version=3, target_platform=platform,
                 backend='polystrata', argv=argv, cwd=str(root), environment=environment,
                 token_settings=tokens, requested_parameters=safe_supplied,
-                monitor_devices=[_monitor_device(gpu_ids[0], ordinal)],
+                monitor_devices=[dict(rank=0, uuid=gpu_ids[0])] if cuda else [_monitor_device(gpu_ids[0], ordinal)],
                 effective_parameters=safe_effective, api_key_configured=bool(p.get('ApiKey')),
-                capabilities=copy.deepcopy(capability), resolved_scoring=scoring_settings(scoring_native),
+                capabilities=copy.deepcopy(capability), resolved_scoring=resolved,
                 native_worker=p['Worker'], native_argv=native_argv,
                 secret_env=['STRATA_API_KEY'] if p.get('ApiKey') else [],
                 warnings='\n'.join(f"KVMEM_CONFIG {x['parameter']}: {x['requested']} -> {x['effective']} ({x['reason']})"

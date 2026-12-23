@@ -17,9 +17,9 @@ MAX_DIRECTORY = 16 * 1024 * 1024
 MAX_RESOURCE = 1024 * 1024
 MAX_TENSORS = 200000
 MAX_PARTS = 128
-FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
+FIELDS = {'Backend', 'Model', 'Worker', 'Gpu', 'RocmPath', 'FastPrefill', 'Vision', 'VisionResidency', 'Mmproj', 'VisionWorker',
           'Tokenizer', 'ChatTemplateFile', 'SpeculativeMode', 'MtpDrafts', 'DraftTokens', 'DraftModel',
-          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType',
+          'DmtpDir', 'DmtpWeights', 'DraftScreen', 'Leviathan', 'KvType', 'DraftVocabFile', 'BatchMtpCap',
           'RecallStrategy', 'Concurrency', 'RetainedSessions',
           'Context', 'HostMiB', 'DiskEnabled', 'DiskMiB', 'Budget', 'Reserve'}
 
@@ -92,6 +92,45 @@ def validate_polystrata_external_mtp(target_arch, target_meta, draft_info):
             f'blk.{src_layer}',
         )
     return True, src_layer, None
+
+
+def validate_polystrata_dflash2(target_arch, target_meta, draft_path):
+    """Check the local draft pair before allocating a GPU. Tensor loading stays in the native worker."""
+    if target_arch != 'qwen4exp':
+        raise ValueError('DFlash2 requires a Qwen4 target (qwen4exp)')
+    path = Path(draft_path or '')
+    if path.suffix.lower() != '.safetensors' or not path.is_file():
+        raise ValueError('DFlash2 requires an existing .safetensors DraftModel')
+    config = path.with_name('config.json')
+    try:
+        if config.stat().st_size > 1024 * 1024:
+            raise ValueError('config.json is too large')
+        cfg = json.loads(config.read_text(encoding='utf-8'))
+        if not isinstance(cfg, dict) or 'DFlash2DraftModel' not in (cfg.get('architectures') or []):
+            raise ValueError('expected DFlash2DraftModel in config.json')
+        taps = (cfg.get('dflash_config') or {}).get('target_layer_ids')
+        width = cfg.get('hidden_size')
+        if (not isinstance(taps, list) or not taps or type(width) is not int or width <= 0
+                or any(type(i) is not int or not 0 <= i < target_meta.get('qwen4exp.block_count', 41) for i in taps)
+                or width != target_meta.get('qwen4exp.embedding_length', width)
+                or cfg.get('block_size') != 8):
+            raise ValueError('incompatible Qwen4 hidden size, block size or target layers')
+        with path.open('rb') as fp:
+            size = int.from_bytes(fp.read(8), 'little')
+            payload = path.stat().st_size - 8 - size
+            if not 0 < size <= 16 * 1024 * 1024 or payload <= 0:
+                raise ValueError('invalid safetensors header size')
+            header = json.loads(fp.read(size))
+        if header.get('fc.weight', {}).get('shape') != [width, len(taps) * width]:
+            raise ValueError('incompatible DFlash2 fc.weight')
+        for key, tensor in header.items():
+            if key == '__metadata__':
+                continue
+            begin, end = tensor['data_offsets']
+            if not 0 <= begin <= end <= payload:
+                raise ValueError('truncated DFlash2 tensor data')
+    except (OSError, TypeError, ValueError, KeyError, AttributeError) as exc:
+        raise ValueError(f'Invalid DFlash2 weights or adjacent config.json ({exc})') from exc
 
 
 def _is_dmtp_dir_candidate(directory):
@@ -337,6 +376,54 @@ def _align_up(value, alignment):
     return (value + alignment - 1) & ~(alignment - 1)
 
 
+GLIMMER_ARCHITECTURE = 'MuseGlimmerForCausalLM'
+
+
+def glimmer_components(path):
+    """Probe only the v3 directory. Unknown files keep the generic launch path."""
+    from model_health_ninfer.framing import HEADER, MAGIC
+    try:
+        with Path(path).open('rb') as stream:
+            magic, size, _ = HEADER.unpack(stream.read(HEADER.size))
+            if magic != MAGIC or not 0 < size <= MAX_DIRECTORY:
+                return None
+            raw = stream.read(size)
+        if len(raw) != size:
+            return None
+        components = json.loads(raw)['components']
+        if components['text']['config']['architectures'] == [GLIMMER_ARCHITECTURE]:
+            return components
+    except (OSError, struct.error, ValueError, KeyError, TypeError, RecursionError):
+        pass
+    return None
+
+
+def glimmer_checks(parameters, mode, components):
+    def matches(name, architecture):
+        component = components.get(name)
+        config = component.get('config') if isinstance(component, dict) else None
+        return isinstance(config, dict) and config.get('architectures') == [architecture]
+
+    if ',' in parameters.get('Gpu', '') or parameters.get('TensorParallel'):
+        yield ('glimmer_gpu', 'Muse Glimmer 的 KVMem 模式仅支持单卡',
+               'Muse Glimmer KVMem requires a single GPU', 'Gpu', None)
+    if parameters.get('KvType') not in (None, '', 'bf16') or parameters.get('FastPrefill'):
+        yield ('glimmer_kv', 'Muse Glimmer 需要 BF16 KV 并关闭快速预填充',
+               'Muse Glimmer requires bf16 KV with FastPrefill off', 'KvType / FastPrefill', None)
+    if mode not in ('none', 'dflash2'):
+        yield ('glimmer_spec', 'Muse Glimmer 仅支持内置 DFlash2 或关闭推测解码',
+               'Muse Glimmer supports embedded DFlash2 or no speculation', 'SpeculativeMode', 'disable_speculative')
+    elif mode == 'dflash2' and not matches('dflash2', 'MuseGlimmerDFlash2'):
+        yield ('no_draft', '模型缺少匹配的 Muse Glimmer DFlash2 组件',
+               'Muse Glimmer requires an embedded DFlash2 component', 'MuseGlimmerDFlash2', 'disable_speculative')
+    if parameters.get('Vision') and not matches('vision', 'MuseGlimmerVisionModel'):
+        yield ('no_vision', '模型缺少匹配的 Muse Glimmer 视觉组件',
+               'Muse Glimmer requires a compatible vision tower', 'MuseGlimmerVisionModel', 'disable_vision')
+    elif parameters.get('Vision') and parameters.get('VisionResidency') == 'cpu':
+        yield ('glimmer_vision', 'Muse Glimmer 图像编码器需使用 GPU 常驻或按需加载',
+               'Muse Glimmer vision requires resident or overlay placement', 'VisionResidency', 'disable_vision')
+
+
 def ninfer_pool_page_stride(layers, kv_heads, planes, page_tokens=NINFER_PAGE_TOKENS):
     if layers <= 0 or kv_heads <= 0 or not planes:
         return 0
@@ -471,9 +558,9 @@ def request_parameters(data):
     if p.get('Backend') not in {'llamacpp', 'ninfer', 'polystrata', 'radiance'}:
         raise ValueError('Unsupported inspection backend')
     for k, v in p.items():
-        if k in ('Vision', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
+        if k in ('Vision', 'FastPrefill', 'DiskEnabled', 'DraftScreen', 'Leviathan'):
             valid = type(v) is bool
-        elif k in ('MtpDrafts', 'DraftTokens', 'Concurrency', 'RetainedSessions',
+        elif k in ('MtpDrafts', 'DraftTokens', 'BatchMtpCap', 'Concurrency', 'RetainedSessions',
                    'Context', 'HostMiB', 'DiskMiB', 'Budget', 'Reserve'):
             valid = type(v) is int and 0 <= v <= 2147483647
         else:
@@ -669,6 +756,7 @@ class Inspection:
                            142:(128,34), 143:(128,28), 144:(128,34), 145:(128,26),
                            146:(128,30), 147:(128,42), 148:(128,50), 149:(128,58)})
             names, spans, unknown = set(), [], set()
+            dspark_quantized = False
             alignment = metadata.get('general.alignment', 32)
             if type(alignment) is not int or not 1 <= alignment <= 1048576 or alignment & (alignment - 1):
                 raise Invalid('Invalid GGUF alignment')
@@ -681,6 +769,11 @@ class Inspection:
                 if any(d == 0 for d in dims) or math.prod(dims) > (1 << 63):
                     raise Invalid('Invalid GGUF tensor dimensions')
                 kind, offset = number('I'), number('Q')
+                # Older dSpark loaders already accept Q8_0 attention weights, but these
+                # projection tensors and BF16 masks need the extended loader.
+                if (kind == 8 and name in ('markov_w1.weight', 'markov_w2.weight', 'joint_proj.weight',
+                                           'mask_embd.weight')) or (kind == 30 and name == 'mask_embd.weight'):
+                    dspark_quantized = True
                 if offset % alignment:
                     raise Invalid('Misaligned GGUF tensor: ' + name)
                 extent = None
@@ -698,7 +791,8 @@ class Inspection:
                 if offset < end or start + offset >= size or (extent is not None and start + offset + extent > size):
                     raise Invalid('Overlapping or truncated GGUF tensor: ' + name)
                 end = offset + (extent or 1)
-        return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version)
+        return dict(metadata=metadata, names=names, unknown=unknown, bytes=size, version=version,
+                    dspark_quantized=dspark_quantized)
 
     def inspect_gguf(self, path):
         first = self.gguf(path)
@@ -762,22 +856,40 @@ class Inspection:
             self.report['model']['default_reasoning_effort'] = effort_info['default']
             if effort_info.get('coeffs'):
                 self.report['model']['reasoning_effort_coeffs'] = effort_info['coeffs']
-        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0'), 'inkling2': ('f16', 'fp8', 'q8_0')}
+        poly_kv = {'qwen35moe': ('f16', 'q8_0'), 'qwen4exp': ('f16', 'q8_0', 'nvfp4', 'sk4v4', 'sk4v2'), 'gemma4': ('f16', 'int8', 'int8k'), 'inkling2_loop': ('f16', 'fp8', 'q8_0', 'q4_0'), 'inkling2': ('f16', 'fp8', 'q8_0', 'q4_0')}
         if self.p['Backend'] == 'polystrata' and arch not in poly_kv:
             self.check('poly_arch', 'warning', '架构不在当前 PolyStrata 启动器声明范围', 'Architecture outside the current PolyStrata launcher profile', f'actual={arch}, profile={"/".join(poly_kv)}', 'worker')
         if self.p['Backend'] == 'polystrata' and arch in poly_kv:
+            if arch != 'qwen4exp' and ('BatchMtpCap' in self.p or self.p.get('DraftVocabFile')):
+                self.check('poly_qwen4_draft', 'error', '并发 MTP 上限和精选草稿词表仅适用于 Qwen4',
+                           'Batch MTP limits and curated draft vocabularies require Qwen4', arch, 'config')
             allowed = poly_kv[arch]
+            if self.p.get('Concurrency', 1) > 1 and 'q4_0' in allowed:
+                allowed = tuple(fmt for fmt in allowed if fmt != 'q4_0')
             self.report['model']['kv_types'] = list(allowed)
             kv=self.p.get('KvType','f16')
             if kv not in allowed:
                 self.check('poly_kv', 'error', 'KV 格式与模型架构不兼容', 'KV format is incompatible with the model architecture', f'{arch}: {", ".join(sorted(allowed))}', 'config')
-            if arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
+            if self.p.get('SpeculativeMode') == 'dflash2':
+                try:
+                    draft = self.path(self.p['DraftModel']) if self.p.get('DraftModel') else None
+                    validate_polystrata_dflash2(arch, meta, draft)
+                except ValueError as exc:
+                    self.report['features']['dflash2'] = 'invalid'
+                    self.check('poly_dflash2', 'error', '请检查 Qwen4 DFlash2 草稿权重及同目录 config.json',
+                               'Check the Qwen4 DFlash2 weights and adjacent config.json',
+                               str(exc), 'config', 'disable_speculative')
+                else:
+                    self.report['features']['dflash2'] = 'present'
+                    self.check('poly_dflash2', 'pass', 'Qwen4 DFlash2 草稿文件检查通过',
+                               'Validated Qwen4 DFlash2 draft files', draft.name, 'config')
+            elif arch in ('qwen4exp', 'qwen35moe', 'clover_moe') and self.p.get('DraftModel'):
                 draft_path = self.path(self.p['DraftModel'])
                 if draft_path.suffix.lower() != '.gguf':
                     err_code = 'qwen4_draft_model_unsupported' if arch == 'qwen4exp' else 'poly_external_mtp_incompatible'
                     self.check(err_code, 'error',
-                               'PolyStrata KVMem 外部草稿仅支持同架构 MTP GGUF，不支持 DFlash2/safetensors',
-                               'External draft under PolyStrata KVMem supports homogeneous MTP GGUF only (not DFlash2/safetensors)',
+                               '外部 MTP 需要同架构 GGUF。使用 DFlash2 权重时请选择 DFlash2 模式',
+                               'External MTP requires a matching GGUF. Select DFlash2 for a Qwen4 DFlash2 safetensors file.',
                                str(draft_path.name), 'config', 'disable_speculative')
                 elif self.required_file(draft_path, 'draft', '外部 MTP 草稿模型', 'External MTP draft model', 'disable_speculative'):
                     draft_info = self.gguf(draft_path)
@@ -877,6 +989,7 @@ class Inspection:
                         self.check('inkling_draft', 'error', 'Inkling 2 Mini 需要配套的 dSpark GGUF', 'Inkling 2 Mini requires its matching dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
                     elif self.required_file(self.path(draft), 'dspark_file', 'dSpark 草稿模型', 'dSpark draft model', 'disable_speculative'):
                         asset = self.gguf(self.path(draft))
+                        self.report['model']['dspark_quantized'] = asset['dspark_quantized']
                         if asset['metadata'].get('general.architecture') != 'dflash' or 'markov_w1.weight' not in asset['names']:
                             self.check('inkling_draft_arch', 'error', '草稿文件不是 Inkling dSpark GGUF', 'The draft asset is not an Inkling dSpark GGUF', 'DraftModel', 'config', 'disable_speculative')
         if self.p['Backend'] == 'polystrata':
@@ -886,7 +999,6 @@ class Inspection:
             overlay_supported = (
                 not worker_is_hip
                 and ',' not in gpu
-                and self.p.get('RecallStrategy', 'legacy') != 'layerwise'
             )
             if self.p.get('Vision'):
                 proj_info = None
@@ -912,11 +1024,6 @@ class Inspection:
                                    'PolyStrata GPU Overlay 仅支持单张 NVIDIA 显卡',
                                    'PolyStrata GPU Overlay requires a single NVIDIA GPU',
                                    f'Gpu={gpu}', 'config')
-                    elif self.p.get('RecallStrategy', 'legacy') == 'layerwise':
-                        self.check('poly_vision_overlay_layerwise', 'error',
-                                   'PolyStrata 分层召回暂不支持 GPU Overlay',
-                                   'PolyStrata layerwise recall does not support GPU Overlay',
-                                   'RecallStrategy=layerwise', 'config')
                     else:
                         self.check('poly_vision_overlay', 'pass',
                                    '已启用 GPU Overlay（来图时按需加载视觉头，空闲自动卸载并归还专家显存）',
@@ -1191,12 +1298,18 @@ class Inspection:
                 for role in ('tokenizer.json', 'tokenizer_config.json', 'chat_template.jinja'):
                     if role not in resources and not (role == 'chat_template.jinja' and self.p.get('ChatTemplateFile')):
                         self.check('missing_' + role, 'warning', '缺少文本资源', 'Text resource missing', role, 'config')
-                if self.p.get('Vision') and 'vision' not in components:
+                glimmer = self.report['model'].get('architecture_id') == GLIMMER_ARCHITECTURE
+                if not glimmer and self.p.get('Vision') and 'vision' not in components:
                     self.check('no_vision', 'error', '已启用图像，但模型没有视觉组件', 'Vision enabled but the model has no vision component', layer='config', fix='disable_vision')
                 mode = self.p.get('SpeculativeMode') or ('mtp' if self.p.get('MtpDrafts', 0) else 'none')
-                if mode in ('mtp','dflash2') and mode not in components:
+                if glimmer:
+                    self.report['model']['kv_types'] = ['bf16']
+                    for code, zh, en, detail, fix in glimmer_checks(self.p, mode, components):
+                        self.check(code, 'error', zh, en, detail, 'config', fix)
+                elif mode in ('mtp','dflash2') and mode not in components:
                     self.check('no_draft', 'error', '模型缺少所选推测解码组件', 'Selected speculative component missing', mode, 'config', 'disable_speculative')
-                capacity = estimate_ninfer_host_kv_capacity(components, self.p)
+                capacity = estimate_ninfer_host_kv_capacity(components,
+                    dict(self.p, KvType='bf16') if glimmer else self.p)
                 if capacity is not None:
                     self.report['model']['host_kv_capacity'] = capacity
                     tag = capacity['kv_type'] + (

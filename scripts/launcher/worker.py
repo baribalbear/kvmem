@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from .recall import require_recall_features, resource_defaults, token_constraints, mtp_history_default
+from .recall import SEALKV_FORMATS, require_recall_features, resource_defaults, token_constraints, mtp_history_default
 
 
 def strategy_profile(capabilities, selected):
@@ -115,6 +115,12 @@ def supports_inkling_fp8(capabilities):
     return isinstance(formats, list) and 'fp8' in formats
 
 
+def supports_inkling_q4(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('inkling2_loop') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'q4_0' in formats
+
+
 def supports_inkling_q8(capabilities):
     models = capabilities.get('model_kv_formats')
     formats = models.get('inkling2_loop') if isinstance(models, dict) else None
@@ -124,6 +130,20 @@ def supports_inkling_q8(capabilities):
 def supports_qwen4(capabilities):
     arches = capabilities.get('model_architectures')
     return isinstance(arches, list) and 'qwen4exp' in arches
+
+
+def supports_qwen4_nvfp4(capabilities):
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('qwen4exp') if isinstance(models, dict) else None
+    return isinstance(formats, list) and 'nvfp4' in formats
+
+
+def supports_qwen4_sealkv(capabilities, fmt):
+    seal = capabilities.get('qwen4_sealkv')
+    models = capabilities.get('model_kv_formats')
+    formats = models.get('qwen4exp') if isinstance(models, dict) else None
+    return (fmt in SEALKV_FORMATS and isinstance(seal, dict) and seal.get('serve') is True
+            and isinstance(formats, list) and fmt in formats)
 
 
 def supports_qwen4_dmtp(capabilities):
@@ -140,6 +160,10 @@ def supports_vision_overlay(capabilities):
 
 
 def require_launch_features(capabilities, parameters):
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') in SEALKV_FORMATS:
+        if (parameters.get('ModelArchitecture', 'qwen4exp') != 'qwen4exp'
+                or not supports_qwen4_sealkv(capabilities, parameters['KvType'])):
+            raise ValueError('SealKV requires a Qwen4 CUDA worker with SealKV serving support')
     if (parameters.get('Backend') == 'ninfer' and parameters.get('Vision')
             and parameters.get('VisionResidency') == 'overlay' and not supports_vision_overlay(capabilities)):
         raise ValueError('所选 NInfer 不支持 GPU Vision Overlay，请更新后端。 / '
@@ -157,10 +181,27 @@ def require_launch_features(capabilities, parameters):
         raise ValueError('Update the llama.cpp worker to a version with native stdio MCP support')
     if parameters.get('Lora') and capabilities.get('fixed_lora') is not True:
         raise ValueError('This worker does not support fixed LoRA; update the llama.cpp worker')
-    if (parameters.get('Backend') == 'polystrata' and '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+    batch_mtp = 'BatchMtpCap' in parameters or '--batch-mtp' in (parameters.get('WorkerArgs') or [])
+    if parameters.get('Backend') == 'polystrata':
+        if 'BatchMtpCap' in parameters and capabilities.get('qwen4_batch_mtp_cap') is not True:
+            raise ValueError('Update the PolyStrata worker to use --batch-mtp-cap')
+        if parameters.get('DraftVocabFile') and capabilities.get('qwen4_draft_vocab_file') is not True:
+            raise ValueError('Update the PolyStrata worker to use --draft-vocab-file')
+    if (parameters.get('Backend') == 'polystrata' and batch_mtp
             and capabilities.get('qwen4_batch_mtp') is not True):
         raise ValueError('当前 PolyStrata 后端不支持 Qwen4 并发 MTP，请更新后端。 / '
                          'Update the PolyStrata worker to use Qwen4 --batch-mtp')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q4_0':
+        if (parameters.get('ModelArchitecture', 'inkling2_loop') not in ('inkling2_loop', 'inkling2')
+                or parameters.get('Concurrency', 1) != 1 or not supports_inkling_q4(capabilities)):
+            raise ValueError('Q4_0 KV requires Inkling 2 Mini, a Windows CUDA worker with Q4_0 support and concurrency 1')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'nvfp4':
+        if batch_mtp:
+            formats = capabilities.get('qwen4_batch_mtp_kv_formats')
+            if not isinstance(formats, list) or 'nvfp4' not in formats:
+                raise ValueError('Update the PolyStrata worker to use NVFP4 with Qwen4 --batch-mtp')
+        if parameters.get('ModelArchitecture', 'qwen4exp') != 'qwen4exp' or not supports_qwen4_nvfp4(capabilities):
+            raise ValueError('NVFP4 KV requires Qwen4 and a PolyStrata CUDA worker with NVFP4 KV support (SM80+)')
     if parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'fp8' and not supports_inkling_fp8(capabilities):
         raise ValueError('This worker does not support Inkling FP8 KV with KVMem')
     if (parameters.get('Backend') == 'polystrata' and parameters.get('KvType') == 'q8_0'
@@ -171,6 +212,12 @@ def require_launch_features(capabilities, parameters):
             and not supports_qwen4(capabilities)):
         raise ValueError('当前 PolyStrata 后端程序不支持 Qwen4 (qwen4exp)，请更新后端程序。 / '
                          'This PolyStrata worker does not support Qwen4 (qwen4exp); update the worker.')
+    if parameters.get('Backend') == 'polystrata' and parameters.get('SpeculativeMode') == 'dflash2':
+        if (capabilities.get('qwen4_dflash2') is not True
+                or parameters.get('DraftTokens', 5) > capabilities.get('qwen4_dflash2_max_drafts', 0)
+                or parameters.get('KvType') not in capabilities.get('qwen4_dflash2_kv_formats', [])
+                or parameters.get('Concurrency', 1) > capabilities.get('qwen4_dflash2_max_concurrency', 0)):
+            raise ValueError('This PolyStrata worker does not support the selected Qwen4 DFlash2 configuration')
     if (parameters.get('Backend') == 'polystrata'
             and (parameters.get('SpeculativeMode') == 'dmtp' or parameters.get('DmtpDir'))
             and not supports_qwen4_dmtp(capabilities)):

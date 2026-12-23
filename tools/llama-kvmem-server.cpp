@@ -184,11 +184,13 @@ static void print_usage(const char * argv0) {
             "  --spec-draft-n-max N       draft tokens (default 3)\n"
             "  --spec-draft-p-min P       min draft probability (default 0)\n"
             "  --spec-draft-model PATH    DFlash2 draft GGUF; optional sidecar for MTP\n"
+            "  --spec-draft-ngl, -ngld N  GPU layers for draft model (default: same as target)\n"
             "  --jinja                    native Jinja rendering (always enabled)\n"
             "  --chat-template TEMPLATE   override model chat template (Jinja text)\n"
             "  --chat-template-file PATH  load a Jinja template file\n"
             "  --chat-template-kwargs JSON  default template arguments\n"
             "  --reasoning-effort LEVEL   template effort; default uses template default, none disables thinking\n"
+            "  --reasoning-summary on|off  mirror reasoning into Responses summaries (default on)\n"
             "  --enable-thinking          Qwen thinking on (default off; request can override)\n"
             "  --no-think                 force thinking off\n"
             "  --reasoning-budget N       thinking token budget: -1 unlimited, 0 end immediately,\n"
@@ -496,23 +498,13 @@ static bool history_suffix(const llama_vocab * vocab, const common_chat_params &
 // unchanged in a function_call_output item.
 static std::vector<json> responses_output_items(
         const common_chat_msg & msg,
-        const std::string & request_id) {
+        const std::string & request_id,
+        bool reasoning_summary) {
     std::vector<json> output;
     if (!msg.reasoning_content.empty()) {
-        output.push_back(json {
-            {"id", "rs_" + request_id},
-            {"summary", json::array({json{
-                {"text", msg.reasoning_content},
-                {"type", "summary_text"},
-            }})},
-            {"type", "reasoning"},
-            {"content", json::array({json{
-                {"text", msg.reasoning_content},
-                {"type", "reasoning_text"},
-            }})},
-            {"encrypted_content", ""},
-            {"status", "completed"},
-        });
+        auto item = kvmem_responses_reasoning_item(request_id, msg.reasoning_content, reasoning_summary);
+        item["status"] = "completed";
+        output.push_back(std::move(item));
     }
     if (!msg.content.empty()) {
         output.push_back(json {
@@ -935,6 +927,7 @@ int main(int argc, char ** argv) {
     int port = 8080;
     int n_ctx = 2048;
     int ngl = 99;
+    int draft_ngl = -1;
     kvmem_server_devices device_config;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> shared_model(nullptr, llama_model_free);
     std::unique_ptr<llama_adapter_lora, decltype(&llama_adapter_lora_free)> adapter(nullptr, llama_adapter_lora_free);
@@ -1158,6 +1151,8 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             st.spec_enabled = st.spec_algorithm != kvmem::SpeculativeAlgorithm::None;
+        } else if (eq(arg, "--spec-draft-ngl") || eq(arg, "-ngld") || eq(arg, "--n-gpu-layers-draft")) {
+            draft_ngl = kvmem_cli_int(arg, need(arg));
         } else if (eq(arg, "--spec-draft-model") || eq(arg, "-md")) {
             st.spec_draft_model = need(arg);
         } else if (eq(arg, "--spec-draft-n-max")) {
@@ -1464,8 +1459,13 @@ int main(int argc, char ** argv) {
         }
     }
     st.vocab = llama_model_get_vocab(st.model);
+    json chat_template_caps = json::object();
     try {
         st.tmpls = common_chat_templates_init(st.model, chat_template);
+        if (st.tmpls) {
+            chat_template_caps = json::parse(common_chat_templates_get_caps(st.tmpls.get()).dump());
+            kvmem_resolve_default_effort(chat_template_caps, st.template_kwargs);
+        }
     } catch (const std::exception & e) {
         fprintf(stderr, "invalid chat template: %s\n", e.what());
         return 1;
@@ -1526,6 +1526,7 @@ int main(int argc, char ** argv) {
             sopts.n_max = st.spec_n_max;
             sopts.p_min = st.spec_p_min;
             sopts.n_gpu_layers = ngl;
+            sopts.draft_gpu_layers = draft_ngl;
             sopts.n_ctx = n_ctx;
             sopts.n_batch = st.n_batch;
             sopts.n_ubatch = cparams.n_ubatch;
@@ -1773,12 +1774,6 @@ int main(int argc, char ** argv) {
         const llama_token eos_id = llama_vocab_eos(st.vocab);
         if (bos_id >= 0) bos_token_str = token_piece(st.vocab, bos_id);
         if (eos_id >= 0) eos_token_str = token_piece(st.vocab, eos_id);
-    }
-    json chat_template_caps = json::object();
-    if (st.tmpls) {
-        // v0.9.0 caps: common_json object, walk insertion order and convert for nlohmann
-        const common_json caps = common_chat_templates_get_caps(st.tmpls.get());
-        chat_template_caps = json::parse(caps.dump());
     }
     json props = {
         // upstream get_res_props fields
@@ -2097,7 +2092,14 @@ int main(int argc, char ** argv) {
             formatted = common_chat_templates_apply(preparation_templates.get(), inputs);
         } catch (const std::exception & e) {
             res.status = 400;
-            res.set_content(json{{"error", std::string("chat template: ") + e.what()}}.dump(), "application/json");
+            std::string message = std::string("chat template: ") + e.what();
+            const auto levels = chat_template_caps.find("reasoning_effort_levels");
+            const auto effort = cr.template_kwargs.find("reasoning_effort");
+            if (levels != chat_template_caps.end() && !levels->empty() && effort != cr.template_kwargs.end()
+                    && std::find(levels->begin(), levels->end(), json::parse(effort->second)) == levels->end()) {
+                message += ". Supported reasoning_effort values: " + levels->dump();
+            }
+            res.set_content(json{{"error", message}}.dump(), "application/json");
             return;
         }
         const std::string prompt = formatted.prompt.str();
@@ -2564,7 +2566,7 @@ int main(int argc, char ** argv) {
                     {"id", "resp_" + request_id},
                     {"model", st.model_name},
                     {"object", "response"},
-                    {"output", responses_output_items(msg, request_id)},
+                    {"output", responses_output_items(msg, request_id, options.reasoning_summary)},
                     {"status", "completed"},
                     {"usage", json {
                         {"input_tokens", (int) toks.size()},
@@ -2628,7 +2630,8 @@ int main(int argc, char ** argv) {
             res.set_chunked_content_provider("text/event-stream",
                 [slot, &st, &req, toks, cid, request_id, created, max_tokens, sparams, formatted, stops, publish_history,
                  spec_stream, ctx, vocab, make_emit_gen_wall, report_prefill, timings, request_metrics, set_spec_metrics,
-                 timings_per_token, include_usage, is_responses, monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
+                 timings_per_token, include_usage, is_responses, reasoning_summary = options.reasoning_summary,
+                 monitor_error, &monitor, monitor_id](size_t, httplib::DataSink & sink) mutable {
                     kvmem_execution_scope execution(st.execution.get());
                     StreamIo io;
                     io.sink = &sink;
@@ -2679,6 +2682,7 @@ int main(int argc, char ** argv) {
                     };
                     if (is_responses) {
                         responses.emplace(formatted, request_id);
+                        responses->state.reasoning_summary = reasoning_summary;
                     }
                     const bool stream_open = is_responses
                         ? [&] {

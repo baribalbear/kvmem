@@ -1,70 +1,24 @@
 diff --git a/src/ops/linear/gguf/gguf_linear.cpp b/src/ops/linear/gguf/gguf_linear.cpp
-index 5209291c357e123700f26fae6184aca127d866a0..79c39895b1d5d56715acc2b31074b1f567285f53 100644
+index 198b2e59fddd378cba8d90ae463cc50e70fb3d4c..36e5b34f183460be8b29347f009e46ea37147346 100644
 --- a/src/ops/linear/gguf/gguf_linear.cpp
 +++ b/src/ops/linear/gguf/gguf_linear.cpp
-@@ -113,7 +113,14 @@ std::int64_t row_bytes(const Weight& w) {
-     return std::int64_t(w.k / block.elements) * block.bytes;
+@@ -116,7 +116,10 @@ std::int64_t row_bytes(const Weight& w) {
+ 
+ // Whether a product of `rows` rows takes the integer matrix kernel. The kernel runs whole 128-row
+ // tiles; a matrix of fewer or other rows (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
+-// value heads) takes the route of a type without the kernel, as does IQ1_M.
++// value heads) takes the route of a type without the kernel, as does IQ1_M. The integer matrix
++// kernel tiles whole 128-row blocks (ggml_bridge_mmq.cuh). Another row count, such as a
++// vocabulary-pruned output head, takes the routes of a type without that kernel: the vector kernel
++// up to kDequantizedVectorColumns columns, then dequantize and GEMM.
+ bool matrix_kernel(QType qtype, std::int32_t rows) {
+     return gguf::has_matrix_kernel(gguf_type(qtype)) && rows % 128 == 0;
  }
- 
--bool matrix_kernel(const Weight& w) { return gguf::has_matrix_kernel(gguf_type(w.qtype)); }
-+// The integer matrix kernel tiles whole 128-row blocks (ggml_bridge_mmq.cuh). Another row count,
-+// such as a vocabulary-pruned output head, takes the routes of a type without that kernel: the
-+// vector kernel up to kDequantizedVectorColumns columns, then dequantize and GEMM.
-+bool matrix_kernel(gguf::GgmlType type, std::int64_t rows) {
-+    return gguf::has_matrix_kernel(type) && rows % 128 == 0;
-+}
-+
-+bool matrix_kernel(const Weight& w) { return matrix_kernel(gguf_type(w.qtype), w.n); }
- 
- // Columns up to which a call of these products takes the vector kernels: the narrowest type's.
- std::int32_t vector_columns(std::span<const GgufProduct> products) {
-@@ -335,7 +342,7 @@ static std::size_t gguf_project_workspace_impl(std::span<const GgufShape> shapes
-             throw std::invalid_argument("gguf workspace: unsupported product geometry");
-         }
-         const auto type = gguf_type(shape.qtype);
--        if (gguf::has_matrix_kernel(type)) {
-+        if (matrix_kernel(type, shape.rows)) {
-             const int layout = gguf::matrix_activation_layout(type);
-             if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
-                 layouts.push_back(layout);
-@@ -379,8 +386,8 @@ static std::size_t gguf_project_workspace_impl(std::span<const GgufShape> shapes
-                     choices.push_back(r);
-                     if (r.q8 || r.lt) plane_rows=std::max(plane_rows,std::size_t(shape.rows));
-                     if (r.q8) {
--                        fixup |= gguf::has_matrix_kernel(gguf_type(shape.qtype));
--                        decode |= !gguf::has_matrix_kernel(gguf_type(shape.qtype));
-+                        fixup |= matrix_kernel(gguf_type(shape.qtype), shape.rows);
-+                        decode |= !matrix_kernel(gguf_type(shape.qtype), shape.rows);
-                     }
-                     // The public capacity query has no output pointer. Even a
-                     // whole-BF16 shape needs the FP32 fallback when its base
-@@ -400,9 +407,10 @@ static std::size_t gguf_project_workspace_impl(std::span<const GgufShape> shapes
-                     const auto r=choices[i];
-                     if (r.tile) (void)layout.alloc_bytes(gguf::mxfp8::tile_activation_bytes(k,t));
-                     if (r.lt) (void)layout.alloc_bytes(gguf::mxfp8::activation_bytes(k,t));
--                    if (r.q8 && gguf::has_matrix_kernel(type))
-+                    const bool matrix=matrix_kernel(type,shapes[i].rows);
-+                    if (r.q8 && matrix)
-                         (void)layout.alloc_bytes(gguf::matrix_activation_bytes(gguf::matrix_padded_k(k),t));
--                    if (r.q8 && !gguf::has_matrix_kernel(type) && t>kDequantizedVectorColumns)
-+                    if (r.q8 && !matrix && t>kDequantizedVectorColumns)
-                         (void)layout.alloc_bytes(std::size_t(k)*t*2);
-                 }
-             }
-@@ -674,7 +682,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
-             if(!direct)gguf::store_plane(plane,w.n,w.n,t,output(p,0),stream);
-             continue;
-         }
--        if (gguf::has_matrix_kernel(type)) {
-+        if (matrix_kernel(w)) {
-             const int layout = gguf::matrix_activation_layout(type);
-             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
-                 return a.layout == layout && a.columns == w.input_columns;
 diff --git a/tests/ops/linear/test_gguf.cpp b/tests/ops/linear/test_gguf.cpp
-index 3f54066d4d06d3b63cf174e989a1b7e62b708f3f..e504b19ac2e394bd833e52de76f165c24cf371ec 100644
+index 6b0e27abd9545a94ab624bab16a05842328c9ab2..668064b61970a494a5ff8ba2ee949add7ed13bd0 100644
 --- a/tests/ops/linear/test_gguf.cpp
 +++ b/tests/ops/linear/test_gguf.cpp
-@@ -542,6 +542,68 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
+@@ -1041,6 +1041,68 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
  // device (`--embedding-residency host`), at the Qwen3.8-27B width: the rows must be bit for bit the
  // ones the same gather reads from a device copy, which are the exact weights rounded to BF16, in a
  // direct launch and in a replayed CUDA graph. `vocabulary` rows tile a random 4096-row block.
@@ -133,9 +87,9 @@ index 3f54066d4d06d3b63cf174e989a1b7e62b708f3f..e504b19ac2e394bd833e52de76f165c2
  int run_mapped_table(const TypeCase& c, std::uint32_t seed, std::int32_t vocabulary) {
      constexpr std::int32_t kK       = 5120;
      constexpr std::int32_t kDistinct = 4096;
-@@ -853,6 +915,15 @@ int main(int argc, char** argv) {
-                       << first_column_width(most) << ".." << most << '\n';
-             failures += f;
+@@ -1532,6 +1594,15 @@ int main(int argc, char** argv) {
+                 failures += f;
+             }
          }
 +        for (const auto& c : cases()) {
 +            if (c.qtype != QType::GGUF_Q6_K && c.qtype != QType::GGUF_Q8_0 &&

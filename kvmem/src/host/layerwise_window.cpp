@@ -1,6 +1,7 @@
 #include "kvmem/layerwise_window.hpp"
 #include <algorithm>
 #include <limits>
+#include <set>
 
 namespace kvmem {
 namespace {
@@ -36,6 +37,75 @@ LayerwiseWindowPlan::LayerwiseWindowPlan(LayerwiseRequestEnvelope envelope,uint6
             e.probe_tokens>e.generation_tokens-rows-e.block_tokens)
             capacity_fail("complete Query must leave the reference native pressure headroom");
     }
+}
+
+LayerwisePinPlan LayerwiseWindowPlan::working_set_pages(
+        const std::vector<std::pair<int64_t,int64_t>>& ranked, uint64_t frontier,
+        const std::vector<LayerwisePinDomain>& domains) const {
+    constexpr uint64_t scale=1000000;
+    if (domains.empty() || pin_ratio_ppm>scale || frontier>coordinate_limit)
+        invalid("invalid file pin policy or history");
+    const uint64_t block=envelope_.block_tokens;
+    // Capacity includes generation space. The selection budget excludes it once.
+    const uint64_t budget=(capacity_-envelope_.generation_tokens)/block;
+    const uint64_t visible=(frontier+block-1)/block;
+    LayerwisePinPlan result;
+    for (const auto& domain:domains) {
+        const auto fixed=domain.required.size();
+        if (fixed>budget || (!domain.required.empty() && *domain.required.rbegin()>=visible))
+            invalid("invalid protected history for file pins");
+        const uint64_t free=budget-fixed;
+        // Round down in block units without overflowing on large contexts.
+        const uint64_t ratio=(free/scale)*pin_ratio_ppm+(free%scale)*pin_ratio_ppm/scale;
+        const auto limit=pin_cap_tokens ? std::min<uint64_t>(ratio,*pin_cap_tokens/block) : ratio;
+        result.layers.push_back({free,ratio,limit});
+    }
+
+    auto ordered=ranked;
+    std::sort(ordered.begin(),ordered.end());
+    for (size_t i=1;i<ordered.size();++i)
+        if (ordered[i].first<ordered[i-1].second) invalid("overlapping file pin intervals");
+    std::set<uint64_t> selected;
+    std::vector<uint64_t> extra(domains.size());
+    for (const auto& span:ranked) {
+        if (span.first<0 || span.second<=span.first || uint64_t(span.second)>envelope_.prompt_end)
+            invalid("invalid file pin interval");
+        const auto first=uint64_t(span.first)/block;
+        const auto last=(uint64_t(span.second)-1)/block+1;
+        if (first>=visible || last-first>budget) continue;
+        // At a prefill boundary test the whole span for fit, including
+        // pending appends. Never charge or materialize future pages.
+        std::fill(extra.begin(),extra.end(),0);
+        bool fits=true;
+        for (auto page=first;page<last && fits;++page) {
+            if (selected.count(page)) continue;
+            for (size_t l=0;l<domains.size();++l) {
+                const auto& d=domains[l];
+                const auto& usage=result.layers[l];
+                if (page<visible && d.resident &&
+                    !std::binary_search(d.resident->begin(),d.resident->end(),page)) {
+                    fits=false;
+                    break;
+                }
+                if (!d.required.count(page) && ++extra[l]>usage.limit-usage.added) {
+                    fits=false;
+                    break;
+                }
+            }
+        }
+        if (!fits) continue;
+        ++result.admitted;
+        for (auto page=first;page<std::min(last,visible);++page) {
+            if (!selected.insert(page).second) continue;
+            for (size_t l=0;l<domains.size();++l) {
+                auto& usage=result.layers[l];
+                if (domains[l].required.count(page)) ++usage.overlap;
+                else ++usage.added;
+            }
+        }
+    }
+    result.pages.assign(selected.begin(),selected.end());
+    return result;
 }
 
 void LayerwiseWindowPlan::validate(LayerwiseWindowState state) const {
@@ -84,12 +154,16 @@ std::optional<uint64_t> LayerwiseWindowPlan::prefill_checkpoint() const {
     } else point=e.prompt_end>4 ? e.prompt_end-4:0;
     return point && point%e.block_tokens==0 ? std::optional<uint64_t>(point):std::nullopt;
 }
-int64_t LayerwiseWindowPlan::prefill_boundary(uint64_t history) const {
-    if (history>coordinate_limit) invalid("prefill history exceeds native coordinates");
+int64_t LayerwiseWindowPlan::prefill_boundary(uint64_t history, std::optional<uint64_t> offset) const {
+    if (history>coordinate_limit || (offset && *offset>history)) invalid("invalid prefill history or offset");
     const auto & e=envelope_;
     auto boundary=int64_t(capacity_)-(e.prefill_window==LayerwiseWindowPolicy::KeepSelected ? 1:2)*int64_t(e.block_tokens)-
         int64_t(e.pressure_probe_tokens);
     if (evaluation_ && history<evaluation_->begin) {
+        // The offset stays constant during append and changes at Pressure.
+        // Equality can reach the Query, so it still needs the full reservation.
+        if (e.reserve_query_final_window && offset && int64_t(evaluation_->begin-*offset)>boundary)
+            return boundary;
         const auto room=int64_t(capacity_)-int64_t(evaluation_->end-evaluation_->begin)-int64_t(e.block_tokens)-int64_t(e.probe_tokens);
         // Constructor proves rows+block+probe<=G<C, so floor is nonnegative.
         boundary=std::min(boundary,room/int64_t(e.block_tokens)*int64_t(e.block_tokens));
@@ -103,7 +177,7 @@ LayerwiseWindowAction LayerwiseWindowPlan::action(LayerwiseWindowState state) co
     if (generation_pressure(state)) return LayerwiseWindowAction::Pressure;
     if (envelope_.prefill_window==LayerwiseWindowPolicy::SemanticChunk && state.history<envelope_.prompt_end)
         return LayerwiseWindowAction::Chunk;
-    const auto boundary=state.history<envelope_.prompt_end ? prefill_boundary(state.history):
+    const auto boundary=state.history<envelope_.prompt_end ? prefill_boundary(state.history,state.history-state.visible_tokens):
         int64_t(capacity_-envelope_.block_tokens);
     if (int64_t(state.visible_tokens)>=boundary) {
         const bool rolling_decode=envelope_.rolling_active_window && state.history>=envelope_.prompt_end;
@@ -132,7 +206,7 @@ uint64_t LayerwiseWindowPlan::admit(LayerwiseWindowState state,uint64_t desired)
             return desired>=rows ? rows:0;
         } else if (state.history<evaluation_->end) invalid("explicit Query was split or its boundary was skipped");
     }
-    const auto boundary=prefill_boundary(state.history);
+    const auto boundary=prefill_boundary(state.history,state.history-state.visible_tokens);
     desired=int64_t(state.visible_tokens)<boundary ?
         std::min(desired,uint64_t(boundary)-state.visible_tokens):std::min<uint64_t>(desired,e.block_tokens);
     auto tokens=std::min({desired,capacity_-state.visible_tokens,e.prompt_end-state.history});

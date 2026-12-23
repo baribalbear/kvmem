@@ -244,7 +244,15 @@
         },
         "mtp": {
           "solo": true,
-          "batch": false,
+          "batch": true,
+          "batch_opt_in": true,
+          "batch_architectures": ["qwen4exp"],
+          "batch_backend": "cuda",
+          "batch_kv": ["q8_0", "nvfp4"],
+          "batch_recall": "legacy",
+          "batch_draft": "embedded",
+          "batch_mtp_cap": {"auto": 0, "minimum": 1, "maximum": 8},
+          "draft_vocab_architectures": ["qwen4exp"],
           "drafts": [
             0,
             1,
@@ -255,8 +263,20 @@
           "draft_asset_by_architecture": {
             "qwen35moe": "embedded",
             "qwen4exp": "embedded",
+            "inkling2_loop": "dspark_gguf",
+            "inkling2": "dspark_gguf",
             "gemma4": "required_gguf"
           }
+        },
+        "dflash2": {
+          "solo": true,
+          "batch": true,
+          "max_concurrency": 8,
+          "drafts": [1, 2, 3, 4, 5, 6, 7],
+          "architectures": ["qwen4exp"],
+          "asset": "required_safetensors",
+          "kv_formats": ["q8_0"],
+          "device_backends": ["cuda"]
         },
         "dmtp": {
           "solo": true,
@@ -280,24 +300,39 @@
           "architectures": [
             "qwen35moe",
             "qwen4exp",
-            "gemma4"
+            "gemma4",
+            "inkling2_loop",
+            "inkling2"
           ],
           "max_concurrency": 8,
           "kv": [
             "f16",
             "q8_0",
             "int8",
-            "int8k"
+            "int8k",
+            "nvfp4",
+            "sk4v4",
+            "sk4v2",
+            "fp8",
+            "q4_0"
           ],
+          "q4_0": {"backend": "cuda", "platform": "windows", "minimum_sm": 80, "max_concurrency": 1, "flash": true},
+          "nvfp4": {"backend": "cuda", "minimum_sm": 80},
+          "sealkv": {"formats": ["sk4v4", "sk4v2"], "backend": "cuda", "minimum_sm": 80, "max_concurrency": 1, "block_tokens": 64, "recall": "layerwise"},
           "max_devices": 1,
           "kv_by_architecture": {
+            "inkling2_loop": ["f16", "fp8", "q8_0", "q4_0"],
+            "inkling2": ["f16", "fp8", "q8_0", "q4_0"],
             "qwen35moe": [
               "f16",
               "q8_0"
             ],
             "qwen4exp": [
               "f16",
-              "q8_0"
+              "q8_0",
+              "nvfp4",
+              "sk4v4",
+              "sk4v2"
             ],
             "gemma4": [
               "f16",
@@ -335,6 +370,26 @@
             "batch_drafts": false,
             "solo_drafts": true,
             "adaptive_kind": "native_cost"
+          },
+          "dflash2": {
+            "max_draft_tokens": 7,
+            "adaptive": true,
+            "ngram": false,
+            "max_concurrency": 8,
+            "max_devices": 1,
+            "draft_asset": "required_safetensors",
+            "batch_drafts": true,
+            "solo_drafts": true,
+            "adaptive_kind": "native_cost",
+            "model_architectures": [
+              "qwen4exp"
+            ],
+            "kv_formats": [
+              "q8_0"
+            ],
+            "device_backends": [
+              "cuda"
+            ]
           },
           "dmtp": {
             "max_draft_tokens": 7,

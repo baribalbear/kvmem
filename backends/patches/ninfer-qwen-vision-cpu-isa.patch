@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b35e8dc88aa55c4528d0597f95f91495054ee35b..c67593dd840cd42c718fb6c0ae4983a250100062 100644
+index ac0bb585d3cc2a20dec8edee360ba6f8c9925824..f605d1f10ec3cb66dc548b0f5f70b803fd21fb54 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -109,6 +109,17 @@ option(NINFER_SM120_NATIVE
+@@ -120,6 +120,17 @@ option(NINFER_SM120_NATIVE
  if(NINFER_SM120_NATIVE AND NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "120a")
    message(FATAL_ERROR "NINFER_SM120_NATIVE requires CMAKE_CUDA_ARCHITECTURES=120a")
  endif()
@@ -104,10 +104,10 @@ index 95f1e647e93f066a872229e13d37593132173515..7f130261f36ca384311b64ef30a2ef16
  // thread beside other lanes' decode and handed over as BF16 host embeddings. Two result buffers
  // alternate, so the next item can encode while prefill still reads the previous one.
 diff --git a/src/models/qwen3_5/execution_sources.cmake b/src/models/qwen3_5/execution_sources.cmake
-index ceb369877bdd92ee0d1f2f0641e73e0c83192c75..85724d7995896742008439d8cd3adb34dc5ebfc4 100644
+index aab13e5033a91108452a93a608d5ef6f78236082..4b546921135bb8681cacefbf31e245ad85444ca7 100644
 --- a/src/models/qwen3_5/execution_sources.cmake
 +++ b/src/models/qwen3_5/execution_sources.cmake
-@@ -13,3 +13,21 @@ target_sources(ninfer_model_runtime PRIVATE
+@@ -14,3 +14,21 @@ target_sources(ninfer_model_runtime PRIVATE
    "${CMAKE_CURRENT_LIST_DIR}/execution/draft.cpp"
    "${CMAKE_CURRENT_LIST_DIR}/execution/visual_scatter.cpp"
  )
@@ -130,10 +130,10 @@ index ceb369877bdd92ee0d1f2f0641e73e0c83192c75..85724d7995896742008439d8cd3adb34
 +  endif()
 +endif()
 diff --git a/src/runtime/engine/model_instance.cpp b/src/runtime/engine/model_instance.cpp
-index 7abf4c1f5d421116571e5e0b17a75c674202ce34..909f520b167eaefc1d54ae6109c64b1b29821996 100644
+index ffd61228cbf4c12c97b8817cc1a36be3dcebd3b4..e9d9c891e482a0713dd8ae97f93f1bc52215d447 100644
 --- a/src/runtime/engine/model_instance.cpp
 +++ b/src/runtime/engine/model_instance.cpp
-@@ -23,6 +23,7 @@
+@@ -26,6 +26,7 @@
  #include "models/qwen3_5/frontend/graft.h"
  #include "models/qwen3_5/load.h"
  #include "models/qwen3_5/execution/expert_runtime.h"
@@ -141,7 +141,7 @@ index 7abf4c1f5d421116571e5e0b17a75c674202ce34..909f520b167eaefc1d54ae6109c64b1b
  #include "models/qwen3_5/expert_admission.h"
  #include "models/qwen3_5/measurement.h"
  #include "runtime/engine/host_memory.h"
-@@ -411,6 +412,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
+@@ -486,6 +487,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
      if (options.kvmem.selected_tokens)
          publish_diagnostic(options.diagnostic_observer,DiagnosticLevel::Info,"KVMEM_RECALL_STRATEGY strategy=%s",
              kvmem::recall_strategy_name(options.kvmem.recall_strategy));

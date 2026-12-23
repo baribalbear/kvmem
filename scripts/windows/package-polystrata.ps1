@@ -276,7 +276,7 @@ $consoleInspection = @('scripts/model_health.py', 'scripts/console_hardware.py',
 $consoleInspection += 'scripts/windows_amd_hardware.py', 'scripts/windows_gpu_hardware.py'
 $consoleFiles = @('scripts/console_state.py', 'scripts/console_radiance.py', 'scripts/launcher-capabilities.json',
                   'scripts/check-recall-worker.py', 'scripts/windows/recall-strategy.ps1')
-foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'update_check.py') {
+foreach ($name in '__init__.py', 'config.py', 'keep_bands.py', 'plan.py', 'export.py', 'systemd.py', 'worker.py', 'recall.py', 'working_set_pins.py', 'update_check.py') {
     $consoleFiles += 'scripts/launcher/' + $name
 }
 foreach ($name in '__init__.py', 'reader.py', 'schema.py', 'layouts.py', 'formats.py', 'framing.py', 'file_io.py', 'LICENSE', 'PROVENANCE.json') {
@@ -298,8 +298,19 @@ foreach($file in Get-ChildItem -LiteralPath (Join-Path $root 'ui/monitor') -Recu
 }
 New-Item -ItemType Directory -Path (Join-Path $out 'backends/polystrata/tools') -Force | Out-Null
 foreach($name in @('strata_tokenizer.py','gguf_reader.py')) { Copy-Item -LiteralPath (Join-Path $terminal "tools/$name") -Destination (Join-Path $out "backends/polystrata/tools/$name") }
+$draftVocab=Join-Path $terminal 'data/draft_vocab.bin'
+if(Test-Path -LiteralPath $draftVocab -PathType Leaf) {
+    $vocabDir=Join-Path $out 'backends/polystrata/data'
+    New-Item -ItemType Directory -Force -Path $vocabDir | Out-Null
+    Copy-Item -LiteralPath $draftVocab -Destination $vocabDir
+}
 Copy-Item -LiteralPath (Join-Path $terminal 'requirements.txt') -Destination (Join-Path $out 'backends/polystrata/requirements.txt')
 Copy-Item -LiteralPath (Join-Path $poly 'LICENSE') -Destination (Join-Path $out 'licenses/PolyStrata-LICENSE.txt')
+if($Backend -eq 'cuda') {
+    $sealSource=Join-Path $poly 'engine/src/poly/sealkv'
+    Copy-Item -LiteralPath (Join-Path $sealSource 'LICENSE') -Destination (Join-Path $out 'licenses/SealKV-Apache-2.0.txt')
+    Copy-Item -LiteralPath (Join-Path $sealSource 'NOTICE') -Destination (Join-Path $out 'licenses/SealKV-NOTICE.txt')
+}
 Copy-Item -LiteralPath (Join-Path $root 'README.md') -Destination (Join-Path $out 'licenses/KVMem-README.md')
 if($GgmlSource) { Copy-Item -LiteralPath (Join-Path $GgmlSource 'LICENSE') -Destination (Join-Path $out 'licenses/llama.cpp-MIT.txt') }
 if($Backend -eq 'cuda' -and $CudaPath -and (Test-Path -LiteralPath (Join-Path $CudaPath 'EULA.txt') -PathType Leaf)) { Copy-Item -LiteralPath (Join-Path $CudaPath 'EULA.txt') -Destination (Join-Path $out 'licenses/CUDA-EULA.txt') }
@@ -323,6 +334,11 @@ $inklingRetained = 1
 $inklingDraft = $false
 $inklingDraftBatch = $false
 $inklingVision = $false
+$inklingQ4 = $false
+$inklingDraftQ8 = $false
+$draftVocabSupported = $false
+$batchCapSupported = $false
+$batchMtpKv = @()
 try {
     $capRun = Invoke-CleanPathPolyCheck (Join-Path $out 'workers/polystrata/strata-poly.exe') @('--kvmem-capabilities')
     if ($capRun.ExitCode -eq 0) {
@@ -331,7 +347,21 @@ try {
             $inklingConcurrency = 8
             $inklingRetained = 16
         }
+        if ($Backend -eq 'cuda') {
+            if ($properties['model_kv_formats']) {
+                $formats = $properties['model_kv_formats'].Value.PSObject.Properties['inkling2_loop']
+                $inklingQ4 = $formats -and ($formats.Value -contains 'q4_0')
+            }
+            if ($properties['qwen4_batch_mtp'] -and $properties['qwen4_batch_mtp'].Value -eq $true) {
+                $batchMtpKv = @('q8_0')
+                if ($properties['qwen4_batch_mtp_kv_formats'] -and
+                    $properties['qwen4_batch_mtp_kv_formats'].Value -contains 'nvfp4') { $batchMtpKv += 'nvfp4' }
+            }
+        }
         $inklingDraft = $properties['inkling2_dspark'] -and $properties['inkling2_dspark'].Value -eq $true
+        $inklingDraftQ8 = $properties['inkling2_dspark_q8'] -and $properties['inkling2_dspark_q8'].Value -eq $true
+        $draftVocabSupported = $properties['qwen4_draft_vocab_file'] -and $properties['qwen4_draft_vocab_file'].Value -eq $true
+        $batchCapSupported = $properties['qwen4_batch_mtp_cap'] -and $properties['qwen4_batch_mtp_cap'].Value -eq $true
         $inklingDraftBatch = $properties['inkling2_dspark_batch'] -and $properties['inkling2_dspark_batch'].Value -eq $true
         $inklingVision = $properties['inkling2_vision'] -and $properties['inkling2_vision'].Value -eq $true
     }
@@ -340,13 +370,19 @@ try {
 }
 $resolvedTarget=if($Target){$Target}elseif($Backend -eq 'hip'){'windows-x64-amd-polystrata'}else{'windows-x64-nvidia-polystrata'}
 $inklingPlatform=if($Backend -eq 'hip'){'windows-hip'}else{'windows-cuda'}
+$polyKv=@('f16','q8_0','int8','int8k')
+if($Backend -eq 'cuda') { $polyKv+=@('fp8','nvfp4') }
 $inklingKv=if($Backend -eq 'hip'){@('f16','q8_0')}else{@('f16','fp8','q8_0')}
+if ($inklingQ4) { $polyKv += 'q4_0'; $inklingKv += 'q4_0' }
 $visionWorkers=@(@($(if($VisionWorker){'strata-vision.exe'}),$(if($VisionHipWorker){'strata-vision-hip.exe'})) | Where-Object {$_})
 $manifest=@{backend='polystrata';gpu_backend=$Backend;target=$resolvedTarget;architecture='qwen35moe';architectures=@('qwen35moe','gemma4','inkling2_loop','inkling2','qwen4exp');models_included=$false;offline_python_included=[bool]$PythonRuntime;
     source=(Get-Content -LiteralPath (Join-Path $root 'backends/versions.json') -Raw|ConvertFrom-Json).polystrata;
-    capability_scope=@{gpu_count=1;kv=@('f16','q8_0','int8','int8k','fp8');max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=$false;
-        inkling2=@{platform=$inklingPlatform;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
+    capability_scope=@{gpu_count=1;kv=$polyKv;max_concurrency=8;solo_mtp_drafts=@(0..3);batch_mtp=($batchMtpKv.Count -gt 0);qwen4_batch_mtp_kv_formats=$batchMtpKv;
+        qwen4_batch_mtp_cap=$batchCapSupported;qwen4_draft_vocab_file=$draftVocabSupported;
+        bundled_draft_vocab=($draftVocabSupported -and (Test-Path -LiteralPath $draftVocab -PathType Leaf));
+        inkling2=@{platform=$inklingPlatform;dspark_q8=$inklingDraftQ8;kv=$inklingKv;max_concurrency=$inklingConcurrency;max_retained_sessions=$inklingRetained;vision=$inklingVision;speculative_decoding=$inklingDraft;batch_mtp=$inklingDraftBatch}};
     validation='provenance/validation.json records configurations actually qualified; packaging alone is not runtime qualification'}
+if($inklingQ4) { $manifest.capability_scope.inkling2.q4_0=@{max_concurrency=1;minimum_sm=80;flash=$true} }
 if($visionWorkers.Count) { $manifest.vision_workers=@($visionWorkers) }
 if($Backend -eq 'hip') { $manifest.hip_archs=$archList; if($RocmVersion) { $manifest.rocm_version=$RocmVersion } }
 elseif($CudaArchs) { $manifest.cuda_archs=@($CudaArchs -split '[;,\s]+' | Where-Object {$_}) }

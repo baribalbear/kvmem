@@ -1,7 +1,7 @@
 # PolyStrata integration
 
-The integration pins upstream `v0.2.20-poly.15` at
-`d729601e0ee36f772df3b39a35c6ef296f0e8745`. The ordered patches in
+The integration pins upstream `v0.2.20-poly.16` at
+`bb3381bda362cfac82dd15ae5ff791f95672f9ce`. The ordered patches in
 `backends/versions.json` carry the native KVMem adapter for Qwen35MoE,
 Qwen4-35B-A3B (`qwen4exp`), Gemma 4 and Inkling 2 Mini (including unified symmetric auto keep bands,
 Tier-2 `attend_batch()` logical `page_starts` prefill for CUDA/HIP, WDDM-aware
@@ -15,7 +15,187 @@ frontend with multimodal `GeneratedHistory`). Prepare the source with
 `backends/polystrata/terminal`. The Windows packager supplies the standalone
 frontend layout used by existing packaged launchers.
 
-Under `v0.2.20-poly.15` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
+### Qwen4 SealKV on CUDA (experimental, one active text request)
+
+Preparing just the PolyStrata backend now supplies all SealKV headers. A CUDA
+build of `strata-poly` compiles `strata_poly_sealkv_obj` without a sibling
+NInfer checkout or a `STRATA_NINFER_SOURCE_DIR` setting. The private headers,
+Apache-2.0 license and source revision are under `engine/src/poly/sealkv/`
+in the prepared tree. See `NOTICE` there for the upstream paths and changes.
+The Windows CUDA package copies both notices into `licenses/`.
+
+Use a Qwen4-35B-A3B GGUF on one NVIDIA SM80+ GPU. Supply comma-separated token
+IDs from the model tokenizer and select either `sk4v4` or `sk4v2` explicitly.
+
+```sh
+build-polystrata/strata-poly --model "$MODEL" --tokens "$TOKEN_IDS" \
+  --kv sk4v4 --max-context 4096 --max-new 8 --kv-whole \
+  --no-graphs --no-draft --lookup 0 --window 1
+```
+
+This runs native QSA. For a longer prompt with KVMem Layerwise recall,
+increase `--max-context` to 12288 and add these arguments for a 4096-token
+budget and RAM-backed 64-token blocks.
+
+```sh
+--kvmem-budget 4096 --kvmem-gen-reserve 2048 --kvmem-host-mib 1024 \
+  --kvmem-recall-strategy layerwise --kvmem-layerwise-query-scorer qsa_indexer \
+  --kvmem-layerwise-prefill-scorer indexer_raw --kvmem-block-tokens 64 \
+  --kvmem-sink-tokens 512 --kvmem-recent-tokens 512 --kvmem-verify-transfers
+```
+
+For native line-protocol serving, replace `--tokens "$TOKEN_IDS"` with
+`--serve`. Without KVMem each request resends its prompt from position zero.
+Generic snapshot files and prefix pins are disabled. KVMem Layerwise manages
+the sealed pages and edge buffers for retained histories.
+
+For an OpenAI-compatible API, use the Python server with the matching
+worker and a GPU UUID from `nvidia-smi -L`.
+
+```sh
+python3 tools/polystrata/server.py --source backends/polystrata \
+  --worker build-polystrata/strata-poly --model "$MODEL" --gpu "$GPU_UUID" \
+  --host 127.0.0.1 --port 18200 --kv-type sk4v4 --context 12288 \
+  --budget 4096 --reserve 2048 --host-mib 2048 --prefill 512 \
+  --retained-sessions 2 --thinking-mode off
+```
+
+The wrapper selects Layerwise, `qsa_indexer`, `indexer_raw`, 64-token blocks,
+whole KV allocation and no graphs. Leave at least 192 tokens for generation
+reserve and 128 recent tokens. The default history reuse can keep multiple
+sessions in RAM. Only one request runs at a time. Use `/v1/chat/completions`
+and verify `kvmem.kv_type` and `kvmem.block_tokens` at `/props`.
+
+In the local console, select a compatible PolyStrata CUDA worker and Qwen4
+GGUF. Choose **SealKV · sk4v4** or **SealKV · sk4v2** under **Cache & history**.
+This applies the required retrieval settings and turns off vision, drafts
+and SSD spill. The default format for other launches is unchanged.
+Both formats use 4-bit keys. Values use 4 or 2 bits respectively.
+
+### Qwen4 DFlash2 on CUDA
+
+KVMem supports Qwen4 DFlash2 for 1–8 text requests on one CUDA GPU with
+legacy recall and Q8_0 KV. Place the matching [RadixArk draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+and its config.json in the same directory. Add these arguments to the usual
+Windows launcher options for the model, worker and GPU.
+
+```powershell
+-SpeculativeMode dflash2 -DraftTokens 5 -KvType q8_0 -Concurrency 2 `
+  -DraftModel 'D:/models/Qwen4-35B-A3B-Dflash2/model.safetensors'
+```
+
+### Choosing the draft method
+
+Choose one method per worker. To switch, relaunch the worker with the new
+selection. The console remembers the GGUF and safetensors paths separately
+while you edit this form. For embedded MTP leave DraftModel empty.
+
+| Mode | Windows options for two concurrent requests |
+|---|---|
+| Embedded Qwen4 MTP | `-SpeculativeMode mtp -DraftTokens 1 -BatchMtpCap 0 -KvType q8_0 -Concurrency 2` |
+| Qwen4 DFlash2 | `-SpeculativeMode dflash2 -DraftTokens 5 -DraftModel PATH -KvType q8_0 -Concurrency 2` |
+| No speculation | `-SpeculativeMode none -DraftTokens 0 -Concurrency 2` |
+
+The Python wrapper accepts `--draft-method dflash2 --draft-model PATH --mtp-drafts 5 --concurrency 2`.
+The native command uses `--kvmem-mtp --window 6 --dflash2 PATH --batch 2`.
+The shared switch allocates verification state. Only the external head proposes
+tokens. Check `/props` for `kvmem.dflash2`, `kvmem.batch_dflash2` and
+`kvmem.dflash2_drafts`. MTP flags and its draft count stay off in this mode.
+DMTP, Layerwise, vision, an explicit draft vocabulary file and batch MTP are
+incompatible with DFlash2. The wrapper checks the model pair and the worker's
+`qwen4_dflash2_max_concurrency` limit.
+
+### DFlash2 batch scheduling
+
+The configured draft ceiling is 1–7, default 5. Provide at least
+`concurrency * (1 + drafts)` prefill rows for batch mode. A launch holds
+up to 31 verification rows including one anchor per active slot. These
+batch policies leave the single-request worker's own width policy unchanged.
+
+| `KVMEM_POLY_DF2_SCHEDULE` | Behavior |
+|---|---|
+| `adaptive` (default) | The KVMem server starts at the upstream width. At 7–8 slots an optional probe can test one candidate per slot. Every six nonterminal windows each request can reduce its own ceiling when fewer than half of proposals match, then recover one level at 75% or more. The batch uses the lowest active ceiling. |
+| `upstream` | Use the upstream slot-count ladder alone. |
+| `fixed` | Use the requested ceiling within the row, model and context limits. |
+
+The default upstream ladder proposes 3 tokens for 1–2 live slots, 2 for 3–4,
+1 for 5–6 and 0 for 7–8. At 7–8 slots the target processes one anchor per
+slot and the external draft rings stay current. The KVMem server selects
+this ladder explicitly by default because the extra rows increased CPU
+expert work and CUDA graph captures on the short tool workload.
+
+Set `KVMEM_POLY_DF2_BUSY_PROBE=1` in the KVMem server environment to try
+the native high-occupancy probe with the adaptive policy. Leave
+`STRATA_POLY_BATCH_DF2_BUCKETS` unset for this experiment. A standalone
+native worker with no explicit buckets enables this probe automatically.
+With the probe, adaptive scheduling can verify one
+candidate per slot at 7–8, keeping the launch within 16 rows. It tracks
+the first candidate of the last eight nonterminal proposals per live request.
+Once there are at least four observations per slot on average, a pooled
+first-match rate below 75% pauses proposals. The target continues processing
+one anchor per slot and updates the external draft rings. Each request drops
+its first-match history after 12 consecutive anchor-only steps. An explicit
+`STRATA_POLY_BATCH_DF2_BUCKETS` setting disables this probe. A new request
+starts with fresh feedback. No policy switches to MTP. The target commits
+only the accepted prefix.
+
+Windows buffered PLE decode also covers flattened DFlash2 verification
+rows that fit the allocated host buffer. If the buffered reader is disabled
+or unavailable, normal PLE reads remain available. See the
+[local eight-agent comparison](benchmarks/polystrata-dflash2-agents-20261219.md)
+for the workload, expert cache settings and verification timings.
+
+The CUDA graph cache distinguishes ordered active slots, compact KV room
+buckets and output modes. It never pads with a parked request. Set
+`KVMEM_POLY_DF2_GRAPH=0` for a comparison without whole-step replay.
+`KVMEM_POLY_BATCH_DF2_METRICS=1` logs widths, anchors and graph use.
+The `qwen4_dflash2_schedule` and `qwen4_dflash2_slot_graph` worker
+capabilities identify builds supporting these controls.
+
+For controlled tests, `STRATA_POLY_DF2_QUANT` selects `q4_0`, `q8_0` or
+`bf16` draft weights. On this Qwen4 model `STRATA_POLY_DF2_VOCAB=248320`
+selects the full head. These controls apply to the drafter only.
+Use `tools/polystrata/concurrency_test.py` with the usual model, tokenizer
+and worker arguments plus `--lanes 2 --dflash2 PATH` to check overlap,
+label isolation and retained history. The test reports simultaneous
+verification and simultaneous proposal counts separately.
+
+See the [scheduler and precision comparison](benchmarks/polystrata-dflash2-scheduler-20261219.md),
+[earlier memory budget tests](benchmarks/polystrata-dflash2-batch-20261219.md)
+and [single-request test](benchmarks/polystrata-dflash2-qwen4-20261219.md).
+
+### Changes in poly.16
+
+The [upstream release](https://github.com/simplexai-labs/PolyStrata/releases/tag/v0.2.20-poly.16)
+adds a per-model VRAM ceiling (`--max-vram-mib`), Windows memory pressure
+checks during allocation, cold expert prefetch, layer-level cancellation
+and XGrammar. KVMem still owns the KV pages, checkpoints and prefix pool.
+Managed Qwen4 can use embedded batch MTP or the CUDA DFlash2 path above.
+Paged BasinKV remains incompatible with `--kvmem-budget`. The wrapper still
+lets the client supply reasoning history. Batched Inkling dSpark does
+not advertise grammar support.
+
+Two Windows CUDA choices follow the [RTX 5080 comparison](benchmarks/polystrata-poly16-qwen4-20261218.md).
+On cards above 10 GiB, the managed allocator can accept a reduced DXGI
+budget when both CUDA and DXGI still have room for the reserve, one more
+mapping and a 256 MiB cushion. Existing limits remain in force. On those
+cards, KVMem Qwen4 with all cold experts mapped (`--ram-experts-mib -1`)
+keeps the load-time read-ahead and skips repeated prefetch during prefill.
+Set `STRATA_READ_AHEAD=1` to try upstream prefetch, especially when weights
+do not fit in RAM. Physical cards up to 10 GiB keep upstream's small-card
+policy. A VRAM reservation on a 16 GiB GPU does not activate that policy.
+
+The local console accepts `["--expert-profile", "counts.bin"]` in PolyStrata
+`WorkerArgs`. Relative paths start at the backend root. Use a dedicated file
+because the worker reads expert counts and writes updated counts back to the
+same path. A new file can be created on the first save.
+
+`ChatTemplateFile` selects the chat template on initial startup as well as
+on model switches. With vision enabled, a user turn containing only images
+keeps the images and uses the `(0, 0)` no-Query marker. Earlier text can still
+provide retrieval anchors. The next text question gets its own query span.
+
+Under `v0.2.20-poly.16` on CUDA, Qwen4 retains resident `DenseTc` prompt scratch by default
 (`STRATA_POLY_DENSE_TC_KEEP=1`) and enables wide masked-MMA MMVQ (`STRATA_POLY_WIDE_MMA=1`),
 in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read-only verify
 (`STRATA_POLY_GDN_RO_VERIFY=1`). Strict byte-exact `window(4) == serial eval(1)` parity checks
@@ -23,17 +203,40 @@ in-place Q8_0 planar repacking (`STRATA_POLY_Q8_PLANES=1`), and linear RO15 read
 Tensor Core MMA vs scalar MMVQ rounding differences. On Windows KVMem builds, CPU worker threads
 preserve the `KVMEM_POLY_SPINS` (default 8,000 iterations) short spin policy rather than upstream's
 2,500 us busy-spin default to avoid contention with Qwen4's 32-thread PLE gather pool; set
-`STRATA_POLY_CPU_SPIN_US=N` (>0) explicitly to opt in to microsecond spinning. On Windows managed
-KVMem launches, Qwen4 uses a hybrid PLE path by default: long-context prefill keeps upstream's
-memory-mapped 32-thread gather while small decode windows (`<= 16` rows, including solo AR/DMTP and
-batched decode) read PLE rows through `DirectIoReader` (`FILE_FLAG_RANDOM_ACCESS`) with inline
-dequantization and DMTP prefix prefetch, avoiding mmap readahead amplification without sacrificing
-prefill throughput (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to disable, or pass `--ple-direct` /
-`STRATA_PLE_DIRECT=auto` to also use the unbuffered direct row cache for prefill).
+`STRATA_POLY_CPU_SPIN_US=N` (>0) explicitly to opt in to microsecond spinning. On Windows managed KVMem launches (`tools/polystrata/server.py` and the local console),
+`STRATA_POLY_AUTO_PLE_DIRECT=1` is enabled by default alongside `STRATA_POLY_MIRROR=0`: Qwen4
+prefill automatically switches to `--ple-direct` (unbuffered direct row reader with a ~100 MiB
+cache) when host-resident model bytes (`gguf_bytes - free_vram`) plus `4 GiB` headroom exceed
+available host RAM—preserving host RAM for cold experts and KVMem history on 16–32 GB hosts—while
+ample-RAM hosts keep upstream's memory-mapped 32-thread gather for prefill. Small decode windows
+(`<= 16` rows, including solo AR/DMTP and batched decode) read PLE rows through `DirectIoReader`
+(`FILE_FLAG_RANDOM_ACCESS`) with inline dequantization and DMTP prefix prefetch in both modes,
+avoiding mmap readahead amplification (set `KVMEM_POLY_QWEN4_BUFFERED_PLE=0` to disable). Pass
+`--ple-mmap`, set `STRATA_POLY_AUTO_PLE_DIRECT=0`, or set `STRATA_PLE_DIRECT=0|1|auto` explicitly
+to override prefill PLE selection; direct `strata-poly` invocations keep upstream's opt-in default.
 
-Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) use F16 or Q8_0 for KVMem. Gemma 4 uses F16, int8 or int8k.
-Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0
-and FP8 E4M3 KV for KVMem on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
+Qwen35MoE and Qwen4-35B-A3B (`qwen4exp`) support F16 and Q8_0 for KVMem.
+Qwen4 also supports native NVFP4 on NVIDIA CUDA SM80+ with Legacy or Layerwise recall.
+Select `nvfp4` in the console, pass `--kv-type nvfp4` to `tools/polystrata/server.py`
+or use `--kv nvfp4` with `strata-poly`. The worker must advertise `nvfp4` under
+`model_kv_formats.qwen4exp`. The Linux console also has a CUDA path for Qwen4 Layerwise. For concurrent drafting see [Qwen4 batch MTP](#qwen4-batch-mtp-opt-in).
+
+Each 256-element KV head stores 128 bytes of packed E2M1 and 16 bytes of UE4M3 scales.
+Two KV heads use 576 bytes per token per attention layer for K and V together.
+QSA pools and recurrent checkpoints are accounted separately. The `--dmtp-weights`
+option controls draft weights independently. Upstream `k8v4` belongs to the separate
+`strata` engine for Qwen3.8-Flash-Next and is unavailable in `strata-poly`.
+
+To check the packed layout and sampled attention without model weights, build and run
+`poly_kvmem_layerwise_test` and `poly_kvmem_kernel_test`. With a local Qwen4 GGUF,
+set `STRATA_GPU_EXPERTS` to a fixed positive count that fits and run
+`poly_kvmem_layerwise_model_test MODEL.gguf nvfp4 32` and repeat with `64`.
+For a model with embedded MTP, use `poly_kvmem_mtp_test MODEL.gguf --nvfp4`
+with `STRATA_POLY_WIDE_MMA=0` for byte comparisons.
+
+Gemma 4 uses F16, int8 or int8k.
+Inkling 2 Mini (`inkling2_loop` and Unsloth `inkling2`) supports FP16, Q8_0,
+FP8 E4M3 and single-sequence Q4_0 KV on Windows CUDA, and FP16 and Q8_0 KV on AMD HIP.
 KVMem owns those models' compact cache and state boundaries. Upstream
 `--kv-resident` uses its own host-backed cache.
 
@@ -46,11 +249,39 @@ maps pages. KVMem controls the compact view and page transfers within that
 limit. Physical page rounding, other slots, and auxiliary buffers also use
 VRAM.
 
-Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Frozen
-expert placement, budget planning, and configurations without VMM also use
-eager allocation. `KVMEM_LEDGER` reports the initial mapped and reserved
-KV bytes across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see
-`KVMEM_RESIDENCY` with per-slot row counts and total mapped bytes.
+Use `--kv-whole` or `STRATA_KVMEM_LAZY_KV=0` for eager allocation. Single-slot
+Windows HIP builds also default to eager allocation under fixed KVMem budgets
+to avoid WDDM DXGI budget overshoots during runtime KV growth (set
+`STRATA_KVMEM_LAZY_KV=1` to opt back into lazy mapping). Frozen expert
+placement, budget planning, and configurations without VMM also use eager
+allocation. `KVMEM_LEDGER` reports the initial mapped and reserved KV bytes
+across sequences. Set `KVMEM_POLY_STORAGE_METRICS=1` to see `KVMEM_RESIDENCY`
+with per-slot row counts and total mapped bytes.
+
+### Qwen4 batch startup and checkpoint recovery
+
+With Legacy recall, history reuse and growable KV on a single CUDA GPU,
+set `STRATA_KVMEM_ELASTIC_SLOTS=1` to start secondary Qwen4 batch slots
+without mapping physical KV pages. The primary keeps its initial mapping.
+Virtual reservations and recurrent buffers still exist. The first use of a
+slot can incur mapping latency. Other configurations keep their usual
+allocation policy. This option leaves completion, handoff and retained
+views unchanged. Set `KVMEM_POLY_SESSION_METRICS=1` to check the startup
+`KVMEM_ELASTIC_SLOTS` line for `mapped_bytes=0` across secondary slots.
+
+Independently of this switch, a Qwen4 Legacy worker with history reuse
+tries to recover the latest sealed checkpoint from the same session on
+`KvFull` during primary prefill or solo decode, including MTP acceptance.
+The request still returns `ERR`. A retry can reuse the recovered prefix
+and may replay the query. If the checkpoint is missing, invalid or
+unrestorable, the worker follows the usual reset path. This does not
+recover arbitrary device failures or active batch decode.
+
+Run `tools/polystrata/cache_admission_test.py` with `--worker`, `--model`,
+`--gpu` and a fresh `--out` per case. Use `--batch-only` with the switch
+above to check startup and reuse. Run `--prefill-oom-only`,
+`--decode-oom-only` and `--decode-oom-only --mtp-drafts 2` separately
+to inject one failure and check the retry in the same worker.
 
 ## Automatic expert uploads on CUDA
 
@@ -80,6 +311,25 @@ v0.20.poly2 wait policy. The worker reads the value once at startup.
 Malformed values and values outside 0–20,000 select the default. Shorter
 waits can reduce CPU use at the cost of more wakeups.
 
+## Qwen4 reasoning history
+
+KVMem disables replay of earlier assistant reasoning by default for Qwen4
+(`qwen4exp`). New answers still use the configured thinking mode and effort.
+Clients can continue sending `reasoning_content`. Before rendering a prompt,
+KVMem excludes historical reasoning and complete leading assistant
+`<think>...</think>` blocks, including those on tool calls since the last
+user message. It retains visible answers, tool calls, arguments and results.
+The same policy applies to token counts and cache lookup. Removing reasoning
+can shorten the reusable prefix after a generation.
+
+To opt in, enable **Preserve previous reasoning** in the console or pass
+`--preserve-thinking` to `tools/polystrata/server.py`. Older saved profiles
+with `PreserveThinking: true` keep that explicit setting. Uncheck it and
+save the profile to disable replay. For a single Chat Completions request,
+`"chat_template_kwargs": {"preserve_thinking": false}` or `true` overrides
+the launch setting. Other PolyStrata model families retain their existing
+default.
+
 ## Automatic settings for concurrent Qwen4 requests
 
 The console and `tools/polystrata/server.py` choose worker settings at launch
@@ -108,9 +358,9 @@ checkpoints can use direct state staging even when the KV view needs a restore.
 ## Qwen4 batch MTP (opt-in)
 
 Choosing MTP alone preserves the single-writer behavior. To also speculate
-during concurrent decode, select embedded MTP and add `"--batch-mtp"` to
-the console's native launch argument array. Keep other arguments in the
-array. With `tools/polystrata/server.py`, for example, add
+during concurrent decode, select embedded MTP and set **Batch MTP · draft
+slots per step** to automatic or a limit. Leaving this control at its default
+keeps any existing `"--batch-mtp"` in the native launch argument array. With `tools/polystrata/server.py`, for example, add
 `--concurrency 4 --kv-type q8_0 --mtp-drafts 3 --batch-mtp` to an existing
 Qwen4 CUDA command. The worker must advertise `qwen4_batch_mtp`. Direct
 worker launches also need `--kvmem-mtp`, `--batch 2` through `--batch 8` and
@@ -119,9 +369,25 @@ is equivalent to passing the batch flag. Remove both to disable batch MTP.
 Use `--mtp-drafts 0` with neither override to disable all MTP in the wrapper.
 
 This path requires one CUDA device, Qwen4 with its own embedded head,
-legacy recall, Q8_0 KV and at least two prefill rows per slot. External
+legacy recall, Q8_0 or NVFP4 KV and at least two prefill rows per slot. External
 draft models and DMTP are unsupported. No active-request threshold changes
 the user's choice. The existing solo path can still use its full window.
+For NVFP4 use `--kv-type nvfp4 --mtp-drafts 3 --concurrency 4 --batch-mtp`.
+The worker must also list `nvfp4` under `qwen4_batch_mtp_kv_formats`. Older
+workers with only `qwen4_batch_mtp` retain Q8_0 support. NVFP4 requires CUDA
+SM80+ and the model's embedded head. With the Windows launcher use
+`-KvType nvfp4 -MtpDrafts 3 -Concurrency 4 -WorkerArgs @('--batch-mtp')`.
+
+### Limit the number of drafting slots
+
+With four concurrent requests, `--batch-mtp --batch-mtp-cap 2` lets at most
+two slots draft in each verification step. Slots take turns. The other
+requests continue ordinary decoding. `0` uses the worker's row budget.
+The wrapper accepts integers from 0 through the configured concurrency.
+PowerShell's `-BatchMtpCap 2` enables batch MTP and sets the cap. Omit
+`-BatchMtpCap` to leave the existing behavior unchanged. The new control
+requires `qwen4_batch_mtp_cap` in the worker's capability report.
+
 In a batch each eligible slot proposes at most one token. A slot near a
 stop, a hold or a memory limit can verify just its ordinary input.
 Only accepted rows advance recurrent state, KV, page statistics and
@@ -137,7 +403,111 @@ rejection. This can change the random draws for a fixed seed. Set
 on your own prompts, especially at high concurrency where verification
 and extra state can outweigh the accepted drafts.
 
+## Qwen4 draft vocabulary
+
+For Qwen4 MTP or DMTP, choose **Bundled · English and CJK** in the console,
+pass `--draft-vocab-file en-cjk` to the wrapper, or use `-DraftVocabFile en-cjk`
+in PowerShell. The worker must advertise `qwen4_draft_vocab_file`. The
+bundled list is PolyStrata's `terminal/data/draft_vocab.bin` (106,299 IDs).
+A packaged frontend resolves it under `data/`. Leave the selection at
+**Model default** for the original draft vocabulary.
+
+The wrapper and PowerShell also accept a custom file path. Direct worker
+launches take a path, for example `--draft-vocab-file /path/to/draft_vocab.bin`.
+Use distinct little-endian signed int32 token IDs from the target tokenizer.
+The list must be nonempty and every ID must be in range. A custom list
+conflicts with `--draft-vocab`. The verifier retains the full target
+vocabulary. Measure acceptance and output quality on the languages you use.
+
 ## Legacy capture and session reuse
+
+### Tool-result replay
+
+Legacy tool refresh scores the incoming tool tail before the final prompt
+token. If the refresh brings a page back, earlier tail tokens have already
+run without that page. With history reuse enabled, text-only requests now
+recompute up to the last **96 captured tokens** against the refreshed pages
+before processing the final token. This lets references in the tool result
+attend to the newly available evidence.
+
+Use `--legacy-tool-replay 32` with `tools/polystrata/server.py` to shorten
+the replay, or `--legacy-tool-replay 0` to disable it. The corresponding
+worker flag is `--kvmem-legacy-tool-replay N` (0 through 2048). Without an
+explicit flag, `KVMEM_POLY_LEGACY_TOOL_REPLAY=0` also disables replay.
+The scoring window still follows `KVMEM_POLY_TOOL_REFRESH_TAIL` and the
+query limit. A larger replay setting cannot extend that window.
+
+The worker checkpoints the start of the requested suffix. On a successful
+swap it restores the prefix and recurrent state, keeps the committed
+retrieval round and user anchors, and rebuilds the suffix at its original
+positions. It checks that the final page IDs match the chosen view.
+This extra forward pass can increase time to first token. Look for
+`KVMEM_TOOL_REPLAY applied=1` with the actual row count and forward time.
+
+The Recent window keeps its original start during this rewind. Count
+partially filled pages at both boundaries. For example, rewinding three
+whole pages out of eight leaves five protected Recent pages at the
+checkpoint. Older selected pages stay visible, and appending the suffix
+restores the full window. Sink, media and the unfinished append page keep
+their normal protection. The worker restores the selected checkpoint KV
+without fetching extra history to fill a shifted window. With
+`KVMEM_POLY_TOOL_REFRESH_TRACE=1`, `KVMEM_TOOL_REPLAY_VIEW` reports the
+initial window, visible rows, restored payload and disk reads.
+
+Replay is skipped if the checkpoint is unavailable, the refresh was
+suppressed, a required page is absent, or the suffix plus final token
+exceeds the query replay or device limit. Layerwise, ordinary user Query
+replay, internal continuations and media prompts keep their existing paths.
+
+### Automatic Legacy tool prefill on CUDA
+
+For eligible text-only Legacy tool returns, the worker runs the prefix
+and captured tail in one layer-by-layer read by default. It reuses
+nonresident expert weights across the two packs within each layer.
+
+| Environment variable | Unset or `1` | `0` |
+| --- | --- | --- |
+| `KVMEM_POLY_LEGACY_TOOL_PACKS` | Pair eligible reads | Use separate reads and disable reuse |
+| `KVMEM_POLY_LEGACY_TOOL_REUSE` | Reuse weights when reads are paired | Keep paired reads and load weights from the host |
+
+Restart the worker after changing either variable. Empty or unrecognized
+values disable the corresponding optimization. Setting `1` still requires
+all the normal eligibility checks.
+
+The path requires single-card, single-stream CUDA Qwen4 with Q8_0 KV,
+history reuse, frozen expert placement, a pinned host mirror, window 1
+and no draft or CUDA graphs. The worker keeps existing launch settings.
+For example, workers using CUDA graphs or dynamic expert placement still
+use separate reads. The tool checkpoint must coincide with the start of
+the captured tail. Both packs must fit the existing append allowance
+without an intervening page exchange and stay below the shared expert
+prefetch threshold.
+
+The optional scratch buffer holds up to 192 MiB of one layer's weights.
+It leaves at least 640 MiB or the configured VRAM reserve, whichever is
+larger. With less than 8 MiB left for the buffer or a failed device
+allocation, the paired read uses the host mirror.
+
+Each pack keeps its original row count. A native mark captures the
+intermediate recurrent state. The worker commits the two sets of KV
+versions, key statistics and attention feedback separately, including
+when the boundary splits a page. Replay still runs on a successful refresh
+under the normal replay rules. Floating-point attention feedback can vary
+across runs, including on the default path. Check the resulting Graph
+scores, ranking and selected pages before relying on a new configuration.
+
+For diagnostics set `KVMEM_POLY_TOOL_PROFILE=1` to log read sizes, packs,
+routing, staging and waits. Level `2` adds CUDA event timing. Check
+`KVMEM_TOOL_PACKS` for actual use, scratch bytes and reused bytes.
+`KVMEM_POLY_TOOL_AUDIT=1` adds fingerprints and extra readbacks to verify
+restored KV and recurrent state. With the audit enabled,
+`KVMEM_POLY_TOOL_VALUES=1` logs individual feedback and page scores,
+required pages and the chosen set. With `KVMEM_POLY_LOGITS_TRACE` set,
+`KVMEM_POLY_TOOL_LOGIT_DUMP` appends the full first-token float logits
+to a file. Use a separate private path per worker. These diagnostics add
+overhead and can produce large logs.
+
+### Capture and session reuse
 
 For Qwen4 batched decode on CUDA, a single accepted token per active
 sequence can use the existing logits synchronization point for K statistics.
@@ -186,18 +556,41 @@ The shared page scorer packs FP16 operands in batches on x86 hosts with
 AVX and F16C when built with GCC or Clang. Other hosts use the same scalar
 rounding rules. The host tests check every finite binary16 value and rounding boundaries.
 
+## Query page quotas
+
+The Web console exposes **Query row aggregation** under **Recall policy** for
+Legacy page-softmax with mean GQA aggregation and LRFU off, and for Layerwise
+QSA Indexer. Both default to **Page quota** with a 50% peak share (D50).
+Changing the split takes effect on the next worker start. The running monitor
+uses the percentage reported by the worker.
+
+After protected pages are reserved, native accumulated scores and cross-row
+peak scores each rank the remaining pages. Each round takes both prefixes,
+counts a shared page once and refills vacancies using the same split. Quotas
+round to the nearest page. At an exact half the smaller marginal page ID
+wins. Legacy propagates each ranking's scores through the graph separately
+before selection. QSA selects independently per layer. The Query span, page
+budget, media constraints, replay and decode behavior stay unchanged.
+
+Set `QueryPeakPercent` in launcher parameters, `-QueryPeakPercent` in the
+Windows backend launcher, `--query-peak-percent` in the PolyStrata server or
+`--kvmem-query-peak-percent` in the native worker. Values are integers from
+0 (native) to 100 (peak only). For example, 25 assigns 75% to native scores
+and 25% to peaks. Other PolyStrata scorers keep native aggregation and reject
+a positive share. Use a matching worker built with the query-quota patch.
+
 ## Layerwise on CUDA Qwen4
 
-The patch series installs `native-layerwise` after `worker-spin`.
+The patch series extends `native-layerwise` with `qsa-indexer` and `layerwise-mtp-pins`.
 Legacy remains the default in the worker, launcher and UI. Discovering
 Layerwise support leaves the selected strategy unchanged. The profile qualifies
-one CUDA device, one active text request, `qwen4exp`, F16 or Q8_0 KV,
-32/64-token pages, RAM history and ordinary decoding. The managed owner
+one CUDA device, one active text or vision request, `qwen4exp`, F16, Q8_0 or NVFP4 KV,
+32/64-token pages, RAM history and ordinary decoding, MTP or DMTP. The managed owner
 uses original logical RoPE positions and eager execution. Check
 `--kvmem-capabilities` on the actual worker. Look for
 `recall_strategies.layerwise.current_layer_q=true` and `query_replay=false`.
 The launch preview can describe other workers. This profile rejects HIP,
-drafting, multiple active sequences, split devices, vision, lazy KV growth
+DFlash2, multiple active sequences, split devices, lazy KV growth
 and SSD, including activation spill. Retained histories share one GPU slot.
 Layerwise uses fixed KV allocations and synchronous capture. Leave
 `STRATA_KVMEM_LAZY_KV` and `KVMEM_ASYNC_CAPTURE` unset or set both to
@@ -233,26 +626,179 @@ leave one page of R. Question pages and sink must leave a rolling page
 in B. The worker rejects oversized evaluations before changing owner.
 It never clips the user interval to the Legacy query limit.
 
-A first message containing both a long archive and a trailing instruction
-starts near the beginning of the prompt. It takes the streaming
-`mode=prefill` path, with no cold selection at the trailing instruction.
-For question-driven recall, send the archive first and ask the question
+During Qwen4 Layerwise prefill, the worker adds the distance to H to the
+actual resident length. If that sum exceeds the ordinary prefill limit
+(B + R minus two pages), another Pressure is inevitable before H. The
+current window can therefore fill to the ordinary limit. At or below that
+limit the worker also reserves the complete aligned projection through the
+template trailer and one safety page, rounding the available space down
+to whole pages. Each Pressure changes the resident length, so admission
+rechecks the distance after selection. This leaves the protected tail,
+scoring and tool continuation policy unchanged.
+
+For a first text request longer than B + R with one user message and
+optional system or developer messages, the frontend can infer a trailing
+task. It looks for a task label, a final question line or the last
+paragraph within the suffix that fits the aligned evaluation and page
+budget. It keeps the full prompt and falls back to the admissible tail
+when no boundary is found. If no tail fits, the original Query remains
+in effect. An explicit `kvmem_query` always takes precedence. A reasoning
+continuation that outgrows the inferred projection drops that inference.
+
+For recall measurements, send the archive first and ask the question
 in a separate user turn in the same conversation. Check actual prefix
 reuse, `mode=current_q` and the per-layer Q records. See the
 [dense enumeration comparison](benchmarks/polystrata-layerwise-qwen4-20261215-needles.md)
 for measured differences and the limits of sparse-index coverage.
 
-Each attention layer consumes its normalized pre-RoPE Q on the producer
+By default each attention layer consumes its normalized pre-RoPE Q on the producer
 stream. The common page-softmax scorer reads only real question rows.
 Each layer gets one independent chronological view. Retained stripes
 move on device and only missing K, V, scales and pooled index bytes
 are uploaded. The indexer writes current keys after restoration. Native
 QSA still selects individual keys for actual attention. Feedback samples
 use the same selected IDs, with one distribution per layer and accepted
-row. A tool continuation has no cold selection. Its Pressure preserves
-accepted question pins and operates only on that layer's resident pages.
+row. Tool continuations keep accepted question pins. Ordinary Pressure
+ranks only resident pages. File protection can separately restore missing
+pages of admitted files when an external tool returns.
 Checkpoints retain the maps, pins and pressure snapshots with the same
 sealed history and recurrent state. Recovery discards partial GPU moves.
+
+For optional native QSA scoring, add these frontend flags to the Layerwise launch.
+
+```text
+--layerwise-query-scorer qsa_indexer --layerwise-prefill-scorer indexer_raw
+--layerwise-indexer-half-life 4096
+```
+
+The worker uses the corresponding `--kvmem-layerwise-*` flags. Query and
+prefill scoring are independent. Defaults are `mean_k` and `attention`.
+`qsa_indexer` ranks pages using each layer's native index projections for
+up to the last 1024 user rows. The complete aligned evaluation must still
+fit. Pass `--layerwise-query-scorer qsa_indexer` to `layerwise_probe.py`
+to check every layer's source and the scored row count. `indexer_raw` uses
+the indexer's prefill feedback. A positive half-life in tokens selects
+a decayed mean and requires `indexer_raw`. Zero keeps the raw sum.
+
+### Vision and GPU Overlay
+
+Use the `vision_residency` list under `recall_strategies.layerwise`. Supply a matching
+`--vision-worker` and `--mmproj`. Use `--vision-device cpu`, `--vision-device gpu`
+for a resident encoder, or `--vision-device gpu --vision-elastic` for GPU Overlay.
+Only the encoder borrows expert cache space. Layerwise KV stays fixed.
+
+For each selection, reserve whole image groups newest first after the question and
+sink, before optional file pins. Leave one rolling page. Pressure can only protect
+pages resident on every layer. A new Query can restore groups from RAM.
+If the aligned evaluation would start inside an image, extend it back to a safe page.
+An expanded multimodal evaluation that exceeds the atomic limits streams as prefill
+without a cold Query. Check `KVMEM_LAYER_MEDIA` and `KVMEM_LAYER_REQUEST`.
+Image-only messages use the ordinary no-Query path.
+
+### Qwen4 MTP and DMTP
+
+For a worker advertising `recall_strategies.layerwise.speculative.mtp`,
+replace `--draft-method none` in the frontend launch with
+`--draft-method mtp --mtp-drafts 3 --layerwise-mtp-history first-layer`.
+The native equivalents are `--kvmem-mtp --window 4 --kvmem-layerwise-mtp-history first-layer`.
+The window includes the target token and one to three draft candidates.
+The native MTP layer follows the first target layer's page IDs and moves
+its own KV, scales and pooled index data. Each target layer scores its
+own history. Only accepted rows advance the parser and feedback. A
+rejected draft extending into the next page contributes no extra column.
+Use `--verify-transfers` for native byte checks and `KVMEM_LAYER_VERIFY`
+records of the offered and accepted rows.
+
+When `speculative.dmtp.available` is true in the Layerwise profile, use
+`--draft-method dmtp --dmtp-dir DIR --mtp-drafts 7` for up to seven candidates.
+The native window includes the target row. Set the directory explicitly and
+leave `STRATA_POLY_DMTP_DIR` unset. Both modes accept a matching external MTP
+GGUF via `--draft-model FILE` if the selected mode advertises `external_mtp_gguf`.
+A top-level Legacy capability alone does not enable these combinations.
+
+To exercise OCR, retained prefixes, eviction and image replacement with the
+standard `tools/polystrata/vision_test.py` assets, add `--layerwise qsa_indexer`
+or `--layerwise mean_k`. For the Overlay and DMTP combination add
+`--vision-device gpu --vision-elastic --dmtp-dir DIR --mtp-drafts 7`.
+
+### Recent file reads and edits
+
+On a worker advertising `working_set_pins` and `dynamic_pin_budget`, the Python frontend can
+prioritize recent file activity from structured calls in text chat history.
+All step windows default to zero. An example for a 32K history budget is
+
+```text
+--pin-edit-steps 20 --pin-reread-steps 40 --pin-read-steps 20 --pin-ratio 0.20
+```
+
+Each assistant turn advances the step counter. The frontend considers
+edits, redundant reads, then other reads. Tool results become eligible on
+the next assistant turn. Every request replaces the candidate list, so
+expired pins also disappear after a session switch.
+
+At each Query or Pressure decision the worker subtracts the union of the
+existing protected pages from each layer's history budget. This includes
+Sink, Recent, any protected question pages already in history and a required
+partial tail. New Query rows use the separate generation reserve. They do
+not reduce the history budget again.
+
+`--pin-ratio` sets the maximum fraction of this remaining space (default
+0.20, range 0 to 1, up to six decimal places). The worker rounds down to
+whole blocks. An explicit `--pin-cap` supplies a second ceiling in tokens,
+also rounded down. The smaller limit wins. Saved settings that contain
+`cap_tokens: 8192` keep that ceiling. Omit the cap to use only the ratio.
+Zero for either limit disables file pins.
+
+For 1024 tokens each of disjoint Sink and Recent and no other protected
+pages, the default limits in tokens are
+
+| History | Dynamic | 32-token blocks | 64-token blocks |
+| ---: | ---: | ---: | ---: |
+| 4096 | 2048 | 384 | 384 |
+| 8192 | 6144 | 1216 | 1216 |
+| 16384 | 14336 | 2848 | 2816 |
+| 32768 | 30720 | 6144 | 6144 |
+| 65536 | 63488 | 12672 | 12672 |
+
+Each file span must fit in every layer. The worker charges only pages
+outside the protected union and counts shared file pages once. A span
+that cannot fit is skipped in full. Unused space stays available to the
+normal selector without a separate KV allocation.
+
+When a tool returns, a read may become eligible after some of its pages
+have already been evicted. With pins and history reuse enabled, the
+frontend marks an external tool result for a worker advertising
+`pin_repair=1`. After live prefix reuse or restoration of the saved
+checkpoint maps, the worker checks whole spans against every layer's
+budget, including protected image groups and a partial tail. Before
+appending the result, it can reload only missing pages of the admitted
+spans from the same version of sealed RAM history. The other slots
+compete on resident prefill scores. All layers publish together.
+A complete resident set needs no transfer. Internal generation and
+prefill resumes do not trigger repair. Older workers keep resident-only
+pins. A new user Query can still select missing file pages at its
+aligned evaluation boundary.
+
+`KVMEM_PIN_RESTORE` reports restored layer-pages (summed across target
+layers), actual upload bytes including the draft plane, and elapsed
+milliseconds. This transfer is separate from ordinary Pressure. No
+cached decode Q is used. Without accepted prefill scores the attention
+policy skips repair and records `KVMEM_PIN_SKIP`.
+Check `KVMEM_WORKING_SET` for candidate counts and request limits.
+`KVMEM_PIN_BUDGET` reports the dynamic budget, proportional and effective
+ceilings, added and overlapping pages, and remaining dynamic tokens by
+stage and layer. Check `KVMEM_PIN_COVERAGE` for actual coverage and
+`KVMEM_LAYER_PRESSURE` for `cold=0`.
+
+To exercise both continuation paths, start a fresh server with the default
+model alias, Q8_0 KV, 32-token pages, 4096 + 2048 tokens, prefill 512,
+history reuse, two retained sessions, thinking off, the step settings
+above and `--verify-transfers`. Run
+`python tools/polystrata/working_set_smoke.py --port PORT --worker-log LOG --output NEW.json`.
+Add `--mtp` for embedded MTP and `--layerwise-query-scorer qsa_indexer`
+for QSA. With a 64-token worker, pass `--block-tokens 64` to the probe.
+Add `--park-first` to test the first repair after a session switch.
+The probe saves requests, replies and native evidence per turn.
 
 The native log distinguishes `KVMEM_LAYER_REUSE`, `KVMEM_LAYER_REQUEST`,
 `KVMEM_LAYER_Q`, `KVMEM_LAYER_TRANSFER`, `KVMEM_LAYER_ACCEPT` and
@@ -280,8 +826,9 @@ for the CUDA and host targets, measurements and limits of the comparison.
 KVMem `RawKey` plane and `idx_raw_ring` saved/restored per checkpoint), GDN and PLE
 recurrent state (`qwen4-gdn-ple-f32-v1`), embedded MTP (`blk.40`), and multi-session
 batching (`Concurrency > 1`). `--kvmem-budget` rejects incompatible `qwen4exp`
-combinations at startup (`--basinkv`, `--kv-resident`, `--kv q4_0`, and external
-`--draft-model` / `--dflash2`). Windows AMD HIP console
+combinations at startup (`--basinkv`, `--kv-resident` and `--kv q4_0`).
+External MTP GGUF overrides and CUDA DFlash2 have separate
+validation paths. Windows AMD HIP console
 launching, ADLX telemetry and ROCm packaging are available for compatible
 RDNA 3 / RDNA 4 builds; hardware coverage still depends on the compiled `gfx`
 targets and local validation.
@@ -375,6 +922,50 @@ paired `solo_refill` and `solo_drain` records, and the accepted frontier
 after a hold and resume. Run the explicit `poly_qwen4_solo_test` target
 on one device to compare GR and output projections against native operations.
 
+### Managed prefill
+
+Multi-slot workers prefill one bound sequence at a time. They can
+merge a query when no other slot is generating. While other slots
+generate, keep the prefix boundary so the scheduler can run decode
+steps there. PLE rows are immutable and shared across slots. The
+residual path usually applies to a long first request because the
+scheduler limits each prefill piece to 512 tokens or less while
+other slots are generating.
+
+Managed prefill uses the capabilities of each read. GPU names, expert
+quantization, KV format, draft choice and fast decode kernels do not
+select these optimizations. Existing model and backend support rules
+still apply. The quality presets are unchanged.
+
+| Switch | When it runs |
+| --- | --- |
+| `KVMEM_POLY_PREFILL_QUERY` | A fresh text prefix and one passive user query fit in one native call. Capture only the requested rows. Keep the planner's limits for checkpoints, images and replay. Layerwise requests use their own boundaries. |
+| `KVMEM_POLY_PREFILL_RESIDUAL` | The CUDA per-layer reader needs more than two residual packs and can borrow up to 1 GiB via VMM. The existing host path handles larger or unavailable loans. Grouped reads keep their own storage. |
+| `KVMEM_POLY_QWEN4_PREFILL_PLE` | Windows automatically selects Direct for a Qwen4 PLE table. Read distinct missing rows in batches, scatter them in token order and use half of the existing row budget for exact prompt hits. Failed reads fall back to Direct for the entire batch. |
+
+Set a switch to `0` before starting the worker to turn off that path.
+The two shared switches accept the earlier `KVMEM_POLY_QWEN4_PREFILL_QUERY`
+and `KVMEM_POLY_QWEN4_PREFILL_RESIDUAL` names when the new names are
+unset. Disabling `KVMEM_POLY_QWEN4_BUFFERED_PLE` also disables prompt
+buffering. Both `STRATA_POLY_AUTO_PLE_DIRECT=1` and `STRATA_PLE_DIRECT=auto`
+can use buffering when their usual memory checks select Direct. Explicit
+`--ple-direct` and `--ple-mmap` keep their original behavior. Active
+read-ahead or a nondefault cache size takes precedence. Specifying the
+defaults (`STRATA_QWEN4_PLE_AHEAD=0` and `STRATA_PLE_CACHE_ROWS=1048576`)
+does not disable buffering. Other architectures do not allocate this cache.
+
+A loan ends with the prompt. When the resident window fills and the
+next appends fit in the two original slots, the worker can return it
+earlier. It accounts for the expert space released by that loan and
+checks current headroom before growing the cache. HIP memory policy
+and decode kernel eligibility are unchanged.
+
+Batch boundaries and CPU/GPU expert placement can change floating-point
+results. Greedy output can differ across runs. To inspect the actual
+paths, use `--kvmem-verify-transfers` in a validation run and look for
+`prefill_query`, `prefill_residual`, `prefill_return` and the PLE reader
+message. Avoid timing with transfer verification enabled.
+
 ### Windows HIP single-request decode (opt-in)
 
 Set `KVMEM_POLY_QWEN4_HIP_SOLO=1` before starting the HIP worker. Leave
@@ -442,6 +1033,16 @@ console, or launch the native worker with `--kvmem-mtp --draft-model FILE
 --window 4` and the managed launch flags. Use FP16, FP8 (CUDA) or Q8_0 target KV.
 The default preset keeps ordinary decoding.
 
+Workers reporting `inkling2_dspark_q8` accept Q8_0 masks, Markov weights
+and joint projections as well as the BF16 mask in the matching dSpark
+release. The launcher inspects tensor types, so a file whose name contains
+Q8_0 but whose projection tensors use legacy formats remains compatible
+with older workers. Select the draft using `--mtp-drafts 3 --draft-model
+/path/to/dspark-Inkling-2-Mini-Q8_0.gguf`. The target KV format is independent.
+The loader expands the mask to F32 and the first Markov and joint projection
+weights to BF16. It copies pre-quantized second Markov weights directly.
+File size savings therefore differ from runtime memory savings.
+
 The draft's full-attention layer keeps at most `--kvmem-budget` history rows
 and 64 extra rows for temporary writes in each slot. Draft weights and
 temporary compute buffers are shared. Each slot keeps its own draft KV and
@@ -453,8 +1054,21 @@ and throughput depend on the workload and expert residency.
 ## Inkling 2 Mini
 
 Select **PolyStrata · Inkling 2 Mini** with a Mainline_Support (`inkling2_loop`)
-or Unsloth (`inkling2`) GGUF. On one Windows CUDA or AMD HIP GPU, FP16/FP8
-decoding supports up to eight active requests and 16 retained conversations,
+or Unsloth (`inkling2`) GGUF. On Windows CUDA, choose `q4_0` in the KV
+selector or pass `--kv-type q4_0 --concurrency 1 --mtp-drafts 0` to the
+wrapper. Use `-KvType q4_0 -Concurrency 1` in PowerShell or `--kv q4_0`
+with the native worker. This requires NVIDIA SM80+, Inkling Flash Attention
+and a worker listing `q4_0` under `model_kv_formats.inkling2_loop`. Leave
+`STRATA_INK_FLASH` enabled. Retained sessions can share one active slot.
+
+For Mini's eight heads of dimension 128, each Q4_0 key or value row stores
+512 bytes of packed codes and 64 bytes of FP16 scales. Together K and V use
+1,152 bytes per token per full-attention layer, down from 2,176 in Q8_0.
+The native archive stores these rows unchanged. Physical GPU page rounding
+and recurrent checkpoints affect total memory separately.
+
+FP16 decoding on Windows CUDA or AMD HIP, and FP8 on Windows CUDA,
+support up to eight active requests and 16 retained conversations,
 subject to the configured GPU and host-memory budgets and worker capabilities
 (`--kv q8_0` runs one active sequence at a time and serializes concurrent
 requests). Each active slot advances on its own KV and recurrent state.
@@ -605,7 +1219,7 @@ cases; sparse question latency still includes state restoration and Query replay
 The backend provides bounded Query/replay, resident-only Pressure on tool
 continuations, process-shared RAM/SSD history storage, native concurrent sequences,
 solo MTP and CPU/GPU vision. Batch execution uses ordinary decode.
-See [launch and package instructions](multi-backend.md#polystrata-qwen35moe-接入2026-10-22-源码).
+See [launch and package instructions](multi-backend.md#polystrata-接入).
 
 The mainline adaptation preserves independent scorer, graph and LRFU controls.
 The console checks the native worker's capability response before launching the
@@ -928,8 +1542,10 @@ architecture, and the GGML commit pinned by PolyStrata. It does not reuse a
 previously installed worker. Compiler caching speeds up repeated builds; build
 and test diagnostics are saved as a CI artifact.
 
-The hosted runner has no GPU or model. It executes only the history and session
-policy tests; the kernel, MTP, GDN state and elastic targets are compiled and
+The hosted runner has no GPU or model. CUDA CI requires the SealKV object
+target, verifies both advertised service formats and checks that an invalid
+speculative window fails before GPU initialization. It also runs the history and session
+policy tests. The kernel, MTP, GDN state and elastic targets are compiled and
 linked, not executed. Host CI also checks image Query/no-Query boundaries and
 the vision log's unload/shutdown lifetime. The CMake dependency-contract test
 evaluates both backend branches without compiling HIP; it is not a HIP build.

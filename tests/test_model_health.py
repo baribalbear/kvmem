@@ -54,6 +54,16 @@ def ninfer(path, *, parts=1, vision=None, mutate=None):
         path.with_name('part.ninfer').write_bytes(header + b'\0'*(4096-len(header)) + payload[512:])
 
 
+def glimmer(path, *, draft=True):
+    def configure(directory):
+        components = directory['components']
+        components['text']['config'].update(architectures=['MuseGlimmerForCausalLM'])
+        if draft:
+            components['dflash2'] = {'config': {'architectures': ['MuseGlimmerDFlash2']}, 'resources': {}}
+        components['vision'] = {'config': {'architectures': ['MuseGlimmerVisionModel']}, 'resources': {}}
+    ninfer(path, mutate=configure)
+
+
 class HealthTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -99,7 +109,7 @@ class HealthTests(unittest.TestCase):
         ready = self.inspect(model, 'polystrata', KvType='f16', RetainedSessions=1)
         self.assertTrue(ready['can_start'])
         self.assertNotIn('poly_arch', {check['code'] for check in ready['checks']})
-        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0'])
+        self.assertEqual(ready['model']['kv_types'], ['f16', 'fp8', 'q8_0', 'q4_0'])
         self.assertEqual(ready['features']['vision'], 'external')
         for kv_type in ('f16', 'fp8', 'q8_0'):
             for concurrency, retained in ((1, 2), (2, 1), (2, 2)):
@@ -240,6 +250,46 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(result['can_start'], supported, result)
             self.assertEqual('inkling_q8_worker' in {check['code'] for check in result['checks']}, not supported)
             self.assertEqual('q8_0' in result['model']['kv_types'], supported)
+
+    def test_inkling_q4_worker_and_concurrency(self):
+        console, controller = self.polystrata_console()
+        worker = self.root / 'worker.exe'
+        worker.write_bytes(b'fixture')
+        for arch in ('inkling2', 'inkling2_loop'):
+            model = self.root / (arch + '.gguf')
+            gguf(model, meta={'general.architecture': arch})
+            params = {'Backend': 'polystrata', 'Model': str(model), 'Worker': str(worker),
+                      'Concurrency': 1, 'RetainedSessions': 1, 'KvType': 'q4_0'}
+            blocked = self.inspect(model, 'polystrata', KvType='q4_0', Concurrency=2)
+            self.assertFalse(blocked['can_start'])
+            self.assertNotIn('q4_0', blocked['model']['kv_types'])
+            report = self.inspect(model, 'polystrata', KvType='q4_0')
+            for supported in (False, True):
+                caps = {'model_kv_formats': {'inkling2_loop': ['f16', 'q4_0'] if supported else ['f16']}}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': params})
+                self.assertEqual(result['can_start'], supported, result)
+                self.assertEqual('q4_0' in result['model']['kv_types'], supported)
+
+    def test_inkling_dspark_q8_is_detected_by_tensor_type(self):
+        console, controller = self.polystrata_console()
+        model, draft, worker = (self.root / name for name in ('inkling.gguf', 'draft.gguf', 'worker.exe'))
+        gguf(model, meta={'general.architecture': 'inkling2'})
+        worker.touch()
+        options = dict(SpeculativeMode='mtp', DraftTokens=3, DraftModel=str(draft), Concurrency=1)
+        parameters = dict(Backend='polystrata', Model=str(model), Worker=str(worker), **options)
+        for kind, cols, size in ((8, 32, 34), (30, 1, 2)):
+            gguf(draft, meta={'general.architecture': 'dflash'}, tensor='markov_w1.weight',
+                 kind=kind, columns=cols, payload=bytes(size))
+            report = self.inspect(model, 'polystrata', **options)
+            self.assertEqual(report['model']['dspark_quantized'], kind == 8)
+            for supported in (False, True):
+                caps = {'inkling2_dspark': True, 'inkling2_dspark_q8': supported}
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(controller, 'worker_capabilities', return_value=caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': parameters})
+                self.assertEqual(result['can_start'], kind == 30 or supported, result)
 
     def test_inkling_dspark_batch_requires_a_compatible_worker(self):
         console, controller = self.polystrata_console()
@@ -390,6 +440,53 @@ class HealthTests(unittest.TestCase):
         for values in (None, [], ['First', 'Second'], 'ExactNativeArchitecture'):
             ninfer(path, mutate=lambda d: d['components']['text']['config'].update(architectures=values))
             self.assertNotIn('architecture_id', self.inspect(path,'ninfer')['model'])
+
+    def test_glimmer_health_and_native_plan(self):
+        from launcher.plan import build_plan
+        path, worker = self.root/'generic.ninfer', self.root/'worker.exe'
+        worker.touch()
+        worker.chmod(0o755)
+        gpu = 'GPU-00000000-0000-0000-0000-000000000001'
+
+        def plan(**settings):
+            params = dict(Backend='ninfer', Model=str(path), Worker=str(worker), Gpu=gpu)
+            params.update(settings)
+            return build_plan({'schema_version': 1, 'parameters': params})
+
+        glimmer(path)
+        for mode in ('none', 'dflash2'):
+            result = self.inspect(path, 'ninfer', SpeculativeMode=mode)
+            self.assertTrue(result['can_start'], result)
+            self.assertEqual(result['model']['kv_types'], ['bf16'])
+            resolved = plan(SpeculativeMode=mode)
+            self.assertNotIn('KvType', resolved['requested_parameters'])
+            argv = resolved['argv']
+            self.assertEqual(argv[argv.index('--kv-dtype')+1], 'bf16')
+            self.assertEqual(argv[argv.index('--spec')+1], mode)
+            if mode == 'dflash2':
+                self.assertEqual(argv[argv.index('--draft-tokens')+1], '5')
+
+        for code, settings in [('glimmer_gpu', dict(Gpu=gpu+','+gpu[:-1]+'2')),
+                               ('glimmer_kv', dict(KvType='int8')),
+                               ('glimmer_kv', dict(FastPrefill=True)),
+                               ('glimmer_spec', dict(SpeculativeMode='mtp')),
+                               ('glimmer_vision', dict(Vision=True, VisionResidency='cpu'))]:
+            with self.subTest(settings=settings):
+                params = health.request_parameters({'schema_version': 1, 'parameters': dict(Backend='ninfer', **settings)})
+                result = health.Inspection(dict(Model=str(path), **params), self.root).run()
+                self.assertFalse(result['can_start'])
+                self.assertIn(code, [c['code'] for c in result['checks']])
+                with self.assertRaisesRegex(ValueError, 'Muse Glimmer'):
+                    plan(**settings)
+        glimmer(path, draft=False)
+        with self.assertRaisesRegex(ValueError, 'embedded DFlash2'):
+            plan(SpeculativeMode='dflash2')
+        self.assertFalse(self.inspect(path, 'ninfer', SpeculativeMode='dflash2')['can_start'])
+        ninfer(path, mutate=lambda d: d['components']['text']['config'].update(model_type='muse_glimmer'))
+        self.assertNotIn('kv_types', self.inspect(path, 'ninfer')['model'])
+        self.assertEqual(plan()['effective_parameters']['KvType'], 'int8')
+        path.write_bytes(struct.pack('<8sQ16s', b'NINFER\0\3', 2**62, b'x'*16))
+        self.assertIsNone(health.glimmer_components(path))
 
     def test_isolated_inspector_reads_ninfer(self):
         path = self.root/'isolated.ninfer'
@@ -968,7 +1065,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'model_architectures': ['qwen35moe', 'gemma4', 'inkling2_loop', 'qwen4exp'],
             'model_kv_formats': {
                 'qwen35moe': ['f16', 'q8_0'],
-                'qwen4exp': ['f16', 'q8_0'],
+                'qwen4exp': ['f16', 'q8_0', 'nvfp4'],
                 'gemma4': ['f16', 'int8', 'int8k'],
                 'inkling2_loop': ['f16', 'fp8', 'q8_0'],
             },
@@ -977,7 +1074,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
             'inkling2_dspark': True,
             'inkling2_dspark_batch': True,
         }
-        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
+        for arch, kv in (('qwen35moe', 'q8_0'), ('qwen4exp', 'q8_0'), ('qwen4exp', 'nvfp4'), ('gemma4', 'int8k'), ('inkling2_loop', 'fp8'), ('inkling2', 'q8_0')):
             model = self.root / f'{arch}.gguf'
             gguf(model, meta={'general.architecture': arch})
             report = self.inspect(model, 'polystrata', KvType=kv)
@@ -988,6 +1085,32 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                 result = controller.inspect_model({'schema_version': 1, 'parameters': params})
             self.assertTrue(result['can_start'], result)
             self.assertEqual(next(c for c in result['checks'] if c['code'] == 'worker_capabilities')['status'], 'pass')
+
+        qwen4 = self.root / 'qwen4exp.gguf'
+        for fmt in ('sk4v4', 'sk4v2'):
+            report = self.inspect(qwen4, 'polystrata', KvType=fmt)
+            for serve in (True, False):
+                worker_caps = dict(caps, model_kv_formats={'qwen4exp': ['q8_0', fmt]},
+                                   qwen4_sealkv={'serve': serve})
+                with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                        [], 0, stdout=json.dumps(report))), patch.object(
+                        controller, 'worker_capabilities', return_value=worker_caps):
+                    result = controller.inspect_model({'schema_version': 1, 'parameters': {
+                        'Backend': 'polystrata', 'Model': str(qwen4), 'Worker': str(worker), 'KvType': fmt}})
+                self.assertEqual(result['can_start'], serve, result)
+                self.assertEqual(fmt in result['model']['kv_types'], serve)
+
+        report = self.inspect(qwen4, 'polystrata', KvType='nvfp4')
+        for old_worker in ({'model_architectures': ['qwen4exp']},
+                           {'model_kv_formats': {'qwen4exp': ['f16', 'q8_0']}}):
+            with patch.object(console.subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(report))), patch.object(
+                    controller, 'worker_capabilities', return_value=old_worker):
+                blocked = controller.inspect_model({'schema_version': 1, 'parameters': {
+                    'Backend': 'polystrata', 'Model': str(qwen4), 'Worker': str(worker), 'KvType': 'nvfp4'}})
+            self.assertFalse(blocked['can_start'])
+            self.assertNotIn('nvfp4', blocked['model']['kv_types'])
+            self.assertIn('poly_worker_kv', {c['code'] for c in blocked['checks']})
 
         gemma = self.root / 'gemma4.gguf'
         report = self.inspect(gemma, 'polystrata', KvType='int8k')
@@ -1063,7 +1186,7 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         report = self.inspect(p1, 'polystrata', KvType='q8_0')
         self.assertTrue(report['can_start'], report)
         self.assertEqual(report['model']['architecture'], 'qwen4exp')
-        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0'])
+        self.assertEqual(report['model']['kv_types'], ['f16', 'q8_0', 'nvfp4', 'sk4v4', 'sk4v2'])
         self.assertEqual(report['model']['reasoning_efforts'], ['low', 'high', 'xhigh'])
         self.assertEqual(report['model']['default_reasoning_effort'], 'high')
         self.assertNotIn('gguf_types', {c['code'] for c in report['checks']})
@@ -1147,11 +1270,11 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
         self.assertFalse(multi['can_start'])
         self.assertIn('poly_vision_overlay_multigpu', {c['code'] for c in multi['checks'] if c['status'] == 'error'})
 
-        # Layerwise blocked
+        # Layerwise support is checked against the selected CUDA worker.
         lw = self.inspect(model, 'polystrata', Worker=str(cuda_worker), Gpu=nvidia_gpu, KvType='q8_0',
                           RecallStrategy='layerwise', Vision=True, VisionResidency='overlay', Mmproj=str(projector))
-        self.assertFalse(lw['can_start'])
-        self.assertIn('poly_vision_overlay_layerwise', {c['code'] for c in lw['checks'] if c['status'] == 'error'})
+        self.assertTrue(lw['can_start'], lw['checks'])
+        self.assertTrue(lw['model']['vision_overlay_supported'])
 
         # AMD HIP (via DLL, RocmPath, HIP UUID, or strata-vision-hip.exe) blocked
         hip_dir = self.root / 'hip_worker_overlay'
@@ -1172,6 +1295,31 @@ class PolyStrataInspectionExtensionsTest(unittest.TestCase):
                                    Mmproj=str(projector), **extra)
                 self.assertFalse(bad['can_start'], bad)
                 self.assertIn('poly_vision_overlay_hip', {c['code'] for c in bad['checks'] if c['status'] == 'error'})
+
+    def test_polystrata_qwen4_dflash2_pair_and_corruption(self):
+        target = self.root / 'qwen4.gguf'
+        gguf(target, meta={'general.architecture': 'qwen4exp', 'qwen4exp.embedding_length': 2048,
+                           'qwen4exp.block_count': 41})
+        draft = self.root / 'model.safetensors'
+        header = json.dumps({'fc.weight': {'shape': [2048, 10240], 'data_offsets': [0, 4]}}).encode()
+        draft.write_bytes(len(header).to_bytes(8, 'little') + header + bytes(4))
+        config = self.root / 'config.json'
+        options = dict(KvType='q8_0', SpeculativeMode='dflash2', DraftTokens=5, DraftModel=str(draft))
+        self.assertEqual(self.inspect(target, 'polystrata', **options)['features']['dflash2'], 'invalid')
+        cfg = {'architectures': ['DFlash2DraftModel'], 'hidden_size': 2048, 'block_size': 8,
+               'dflash_config': {'target_layer_ids': [19, 23, 27, 31, 35]}}
+        config.write_text(json.dumps(cfg), encoding='utf8')
+        report = self.inspect(target, 'polystrata', **options)
+        self.assertEqual(report['features']['dflash2'], 'present')
+        self.assertFalse(any(c['status'] == 'error' for c in report['checks']), report['checks'])
+        for change in ({'hidden_size': 512}, {'block_size': 16}, {'architectures': ['DMTP']},
+                       {'dflash_config': {'target_layer_ids': [42]}}):
+            config.write_text(json.dumps({**cfg, **change}), encoding='utf8')
+            with self.assertRaises(ValueError):
+                health.validate_polystrata_dflash2('qwen4exp', {}, draft)
+        config.write_text(json.dumps(cfg), encoding='utf8')
+        draft.write_bytes(draft.read_bytes()[:-1])
+        self.assertEqual(self.inspect(target, 'polystrata', **options)['features']['dflash2'], 'invalid')
 
     def test_polystrata_qwen4_dmtp_validation(self):
         q4_with_mtp = self.root / 'qwen4-mtp.gguf'

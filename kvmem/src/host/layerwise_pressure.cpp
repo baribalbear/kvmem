@@ -38,7 +38,8 @@ size_t distance_bucket(uint64_t position,uint64_t start,uint32_t block_tokens) {
     return bucket;
 }
 bool valid_scorer(LayerwisePrefillScorer scorer) {
-    return scorer==LayerwisePrefillScorer::Attention || scorer==LayerwisePrefillScorer::Lift;
+    return scorer==LayerwisePrefillScorer::Attention || scorer==LayerwisePrefillScorer::Lift ||
+           scorer==LayerwisePrefillScorer::IndexerRaw;
 }
 const LayerwisePrefillValue* find(const LayerwisePrefillState& state, uint64_t start) {
     const auto i=std::lower_bound(state.values.begin(),state.values.end(),start,
@@ -54,10 +55,12 @@ LayerwisePrefillPressure::LayerwisePrefillPressure(SessionIdentity session,
         !std::is_sorted(layers_.begin(),layers_.end()) ||
         std::adjacent_find(layers_.begin(),layers_.end())!=layers_.end() ||
         !options.block_tokens || !options.select_tokens || options.select_tokens%options.block_tokens || !options.interval ||
-        !std::isfinite(options.half_life) || options.half_life<=0 || !valid_scorer(options.scorer))
+        !std::isfinite(options.half_life) || options.half_life<=0 || !valid_scorer(options.scorer) ||
+        (options.indexer_half_life && options.scorer!=LayerwisePrefillScorer::IndexerRaw))
         fail(MemoryErrorCode::InvalidPlan,"invalid per-layer prefill policy");
     add(options.select_tokens,options.reserve_tokens);
     state_.session=session;state_.scorer=options.scorer;
+    state_.indexer_half_life=options.indexer_half_life;
     for (auto layer:layers_) state_.layers.push_back({layer,{},0,0,0});
 }
 
@@ -74,7 +77,9 @@ std::vector<uint32_t> LayerwisePrefillPressure::rows(uint64_t begin,uint32_t cou
     const uint32_t stride=options_.stride ? options_.stride : count;
     std::vector<uint32_t> result;
     for (uint32_t row=count-1;;) {
-        result.push_back(row);
+        if (options_.scorer!=LayerwisePrefillScorer::IndexerRaw ||
+            local+uint64_t(row)+1>=options_.competitive_tokens)
+            result.push_back(row);
         if (row<stride) break;
         row-=stride;
     }
@@ -93,6 +98,18 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
         fail(MemoryErrorCode::InvalidPlan,"prefill rows differ from the admitted native sample schedule");
     if (packet.layers.size()!=layers_.size())
         fail(MemoryErrorCode::InvalidPlan,"missing independent target-layer prefill mass");
+    // Each accepted sample is timestamped at its original token. Compute
+    // the weights once for every layer, including rows in the first chunk.
+    const auto half_life=options_.indexer_half_life;
+    const bool raw=options_.scorer==LayerwisePrefillScorer::IndexerRaw;
+    const double elapsed=double(end-state_.layers.front().end);
+    const double decay=raw && !half_life ? 1. : std::exp2(-elapsed/(raw ? half_life : options_.half_life));
+    std::vector<double> weights;
+    if (half_life) {
+        weights.reserve(packet.rows.size());
+        for (auto row:packet.rows)
+            weights.push_back(std::exp2(-double(packet.count-1-row)/half_life));
+    }
     auto next=state_;
     std::set<uint32_t> seen;
     for (const auto& input:packet.layers) {
@@ -105,14 +122,30 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
         if (input.history.size()>SIZE_MAX/packet.rows.size() ||
             input.masses.size()!=input.history.size()*packet.rows.size())
             fail(MemoryErrorCode::InvalidPlan,"missing native prefill matrix rows/columns");
-        const double decay=std::exp2(-double(end-old.end)/options_.half_life);
         struct Update {
             LayerwisePrefillValue value;
             size_t exposed_row=std::numeric_limits<size_t>::max();
         };
         std::map<uint64_t,Update> updated;
+        if (raw) {
+            if (input.starts.size()!=input.history.size())
+                fail(MemoryErrorCode::InvalidPlan,"missing raw indexer columns");
+            // Off-device records also age. Their past contribution must
+            // have the correct weight if they become visible again.
+            for (auto prior:old.values) {
+                if (half_life) {
+                    prior.mass=multiply(decay,prior.mass);
+                    prior.exposure=multiply(decay,prior.exposure);
+                }
+                updated.emplace(prior.original_start,Update{prior});
+            }
+        }
         for (auto key:input.history) {
             if (key%options_.block_tokens) fail(MemoryErrorCode::InvalidPlan,"unaligned prefill logical key");
+            if (raw) {
+                updated.try_emplace(key,Update{{key}});
+                continue;
+            }
             const auto* prior=find(old,key);
             updated.emplace(key,Update{{key,multiply(decay,prior?prior->mass:0),
                                            multiply(decay,prior?prior->exposure:0),
@@ -125,7 +158,7 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
         columns.reserve(std::min(input.starts.size(),input.history.size()));
         for (size_t p=0;p<std::min(input.starts.size(),input.history.size());++p)
             columns.push_back(&updated.at(input.history[p]));
-        const double inv=1./packet.rows.size();
+        const double inv=raw ? 1. : 1./packet.rows.size();
         const bool lift=options_.scorer==LayerwisePrefillScorer::Lift;
         std::vector<std::array<uint32_t,layerwise_lift_buckets>> counts;
         std::array<double,layerwise_lift_buckets> means{};
@@ -163,7 +196,7 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
                 for (size_t p=0;p<input.history.size();++p) {
                     const auto value=input.masses[row*input.history.size()+p]; finite(value); sum.add(value);
                 }
-                if (std::abs(sum.value()-1.)>.005)
+                if (!raw && std::abs(sum.value()-1.)>.005)
                     fail(MemoryErrorCode::InvalidPlan,"invalid native prefill attention mass sum");
             }
             std::array<double,layerwise_lift_buckets> scaled{};
@@ -177,12 +210,18 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
                     scaled[b]=multiply(inv,norm>0 ? means[b]/norm : 1./std::max<uint64_t>(visible,1));
             }
             const auto position=add(packet.local_begin,packet.rows[row]);
+            const double weight=half_life ? weights[row] : inv;
             // Preserve upstream's starts/history zip boundary. Valid native
             // segment packets have one start per history entry.
             for (size_t p=0;p<columns.size();++p) {
                 if (input.starts[p]>position) continue;
                 auto& update=*columns[p];
-                update.value.mass+=multiply(inv,input.masses[row*input.history.size()+p]);
+                update.value.mass+=multiply(weight,input.masses[row*input.history.size()+p]);
+                if (raw && !half_life) {
+                    finite(update.value.mass);
+                    update.value.exposure=1.;
+                    continue;
+                }
                 if (lift) {
                     const auto original=add(end-packet.count,packet.rows[row]);
                     update.value.expected+=scaled[distance_bucket(original,input.history[p],options_.block_tokens)];
@@ -190,7 +229,9 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
                 }
                 if (update.exposed_row!=row) {
                     update.exposed_row=row;
-                    update.value.exposure+=inv;
+                    // Count a visible zero too. Split segments credit the
+                    // same logical page only once per accepted row.
+                    update.value.exposure+=weight;
                 }
             }
         }
@@ -204,7 +245,7 @@ bool LayerwisePrefillPressure::accept(const LayerwisePrefillAcceptance& packet) 
 
 void LayerwisePrefillPressure::restore(LayerwisePrefillSnapshot state,uint64_t position) {
     if (!(state.session==session_)) fail(MemoryErrorCode::Stale,"foreign prefill snapshot");
-    if (state.layers.size()!=layers_.size() || state.scorer!=options_.scorer)
+    if (state.layers.size()!=layers_.size() || state.scorer!=options_.scorer || state.indexer_half_life!=options_.indexer_half_life)
         fail(MemoryErrorCode::InvalidPlan,"incomplete prefill snapshot or different scoring policy");
     for (size_t i=0;i<layers_.size();++i) {
         const auto& layer=state.layers[i];
@@ -214,13 +255,13 @@ void LayerwisePrefillPressure::restore(LayerwisePrefillSnapshot state,uint64_t p
         for (size_t b=0;b<layerwise_lift_buckets;++b) {
             finite(layer.bucket_mass[b]);finite(layer.bucket_pairs[b]);
             if ((!layer.bucket_pairs[b] && layer.bucket_mass[b]) ||
-                (options_.scorer==LayerwisePrefillScorer::Attention && (layer.bucket_mass[b] || layer.bucket_pairs[b])))
+                (options_.scorer!=LayerwisePrefillScorer::Lift && (layer.bucket_mass[b] || layer.bucket_pairs[b])))
                 fail(MemoryErrorCode::InvalidPlan,"invalid prefill lift profile");
         }
         uint64_t prior=0; bool first=true;
         for (const auto& value:layer.values) {
             finite(value.mass); finite(value.exposure);finite(value.expected);
-            if (options_.scorer==LayerwisePrefillScorer::Attention && value.expected)
+            if (options_.scorer!=LayerwisePrefillScorer::Lift && value.expected)
                 fail(MemoryErrorCode::InvalidPlan,"unexpected lift values in attention snapshot");
             if (value.original_start%options_.block_tokens || (!first && value.original_start<=prior))
                 fail(MemoryErrorCode::InvalidPlan,"invalid prefill snapshot logical keys");
@@ -235,11 +276,33 @@ void LayerwisePrefillPressure::restore(LayerwisePrefillSnapshot state,uint64_t p
     state_=std::move(state);
 }
 
+LayerwisePressureDomain layerwise_pressure_domain(const MemorySnapshot& memory,
+    const std::vector<uint64_t>& mandatory, uint64_t budget_blocks, uint32_t sinks, uint32_t tail_blocks) {
+    std::set<uint64_t> resident(memory.resident.begin(),memory.resident.end());
+    std::set<uint64_t> fixed(mandatory.begin(),mandatory.end());
+    for (size_t i=0;i<std::min<size_t>(sinks,memory.blocks.size());++i) fixed.insert(memory.blocks[i].block.id);
+    for (auto id:fixed) if (!resident.count(id))
+        fail(MemoryErrorCode::Stale,"mandatory/sink Pressure block is outside this layer's resident lineage");
+    if (fixed.size()>budget_blocks)
+        fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
+    if (tail_blocks) {
+        size_t protected_tail=0;
+        for (size_t i=memory.blocks.size();i>0 && protected_tail<tail_blocks && fixed.size()<budget_blocks;--i) {
+            const auto id=memory.blocks[i-1].block.id;
+            if (!resident.count(id)) continue;
+            fixed.insert(id);
+            ++protected_tail;
+        }
+    }
+    return {std::move(resident),std::move(fixed)};
+}
+
 namespace {
 std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& catalog,
     const SessionIdentity& session_,const std::vector<uint32_t>& layers_,
     const LayerwisePrefillOptions& options_,const LayerwisePrefillSnapshot& state_,
-    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks,bool lift) {
+    const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks,bool lift,
+    const std::vector<uint64_t>& files = {}) {
     if (catalog.descriptor().layout.block_tokens!=options_.block_tokens ||
         catalog.layers().size()!=layers_.size() || !budget || budget%options_.block_tokens ||
         budget>options_.select_tokens || budget/options_.block_tokens>UINT32_MAX ||
@@ -256,23 +319,10 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         if (!(memory.stamp.session==session_) || history.end>memory.stamp.frontier)
             fail(MemoryErrorCode::Stale,"Pressure history differs from accepted native owner");
         if (memory.blocks.size()>UINT32_MAX) fail(MemoryErrorCode::InvalidPlan,"Pressure catalog too large");
-        std::set<uint64_t> resident(memory.resident.begin(),memory.resident.end());
-        std::set<uint64_t> fixed(mandatory.begin(),mandatory.end());
-        for (size_t i=0;i<std::min<size_t>(sinks,memory.blocks.size());++i) fixed.insert(memory.blocks[i].block.id);
-        for (auto id:fixed) if (!resident.count(id))
-            fail(MemoryErrorCode::Stale,"mandatory/sink Pressure block is outside this layer's resident lineage");
-        const size_t budget_blocks=budget/options_.block_tokens;
-        if (fixed.size()>budget_blocks)
-            fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
-        if (tail_blocks) {
-            size_t protected_tail=0;
-            for (size_t i=memory.blocks.size();i>0 && protected_tail<tail_blocks && fixed.size()<budget_blocks;--i) {
-                const auto id=memory.blocks[i-1].block.id;
-                if (!resident.count(id)) continue;
-                fixed.insert(id);
-                ++protected_tail;
-            }
-        }
+        auto domain=layerwise_pressure_domain(memory,mandatory,budget/options_.block_tokens,sinks,tail_blocks);
+        domain.fixed.insert(files.begin(),files.end());
+        const auto& resident=domain.resident;
+        const auto& fixed=domain.fixed;
         LayerwisePressureChoice choice; choice.model_layer=layers_[l];
         choice.accepted_score_end=history.end; choice.samples=history.samples; choice.chunks=history.chunks;
         std::vector<uint32_t> candidates,required;
@@ -285,16 +335,38 @@ std::vector<LayerwisePressureChoice> select_seeds(const LayerwiseMemoryCatalog& 
         lift_top+=1.;
         for (size_t i=0;i<memory.blocks.size();++i) {
             const auto& block=memory.blocks[i].block;
-            if (!resident.count(block.id)) continue;
+            // Mandatory ordinals can include a cold file page. Keep the
+            // score frame and the recency fallback strictly resident-only.
+            const bool live=resident.count(block.id)!=0;
+            if (!live && files.empty()) continue;
+            if (fixed.count(block.id)) {
+                if (!live && memory.blocks[i].host_version!=block.content_version)
+                    fail(MemoryErrorCode::Stale,"missing sealed file page");
+                required.push_back(uint32_t(i));
+                choice.fixed.push_back(block.id);
+            }
+            if (!live) continue;
             candidates.push_back(uint32_t(i)); choice.candidates.push_back(block.id);
             const auto* value=find(history,block.original_start);
             const double score=lift && have_lift ?
                 (value && value->expected>0 ? value->mass/value->expected : lift_top) :
                 (value && value->exposure>0 ? value->mass/value->exposure : 0);
             finite(score); choice.scores.push_back(score); positive|=score>0;
-            if (fixed.count(block.id)) {required.push_back(uint32_t(i)); choice.fixed.push_back(block.id);}
         }
-        if (!positive) fail(MemoryErrorCode::Pending,"layer Pressure lacks positive accepted attention; no recency fallback");
+        if (required.size()!=fixed.size())
+            fail(MemoryErrorCode::Stale,"unknown pinned file page");
+        if (!positive) {
+            if (options_.scorer!=LayerwisePrefillScorer::IndexerRaw)
+                fail(MemoryErrorCode::Pending,"layer Pressure lacks positive accepted attention; no recency fallback");
+            // raw_global_scores: sum target evidence by logical identity.
+            // Use the same eligible candidates across score sources.
+            for (size_t i=0;i<candidates.size();++i) {
+                const auto key=memory.blocks[candidates[i]].block.original_start;
+                for (const auto& peer:state_.layers)
+                    if (const auto* value=find(peer,key)) choice.scores[i]+=value->mass;
+                finite(choice.scores[i]);
+            }
+        }
         if (required.size()>budget/options_.block_tokens)
             fail(MemoryErrorCode::BudgetExceeded,"mandatory Pressure blocks exceed Active budget");
         const auto selected=pressure_selection(candidates,choice.scores,required,uint32_t(budget/options_.block_tokens));
@@ -329,6 +401,13 @@ std::vector<LayerwisePressureChoice> LayerwisePrefillPressure::select(const Laye
     const std::vector<uint64_t>& mandatory,uint64_t budget,uint32_t sinks,uint32_t tail_blocks) const {
     return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,tail_blocks,
         options_.scorer==LayerwisePrefillScorer::Lift);
+}
+
+std::vector<LayerwisePressureChoice> LayerwisePrefillPressure::select_pin_repair(
+    const LayerwiseMemoryCatalog& catalog,const std::vector<uint64_t>& mandatory,
+    const std::vector<uint64_t>& files,uint64_t budget,uint32_t sinks,uint32_t tail_blocks) const {
+    return select_seeds(catalog,session_,layers_,options_,state_,mandatory,budget,sinks,tail_blocks,
+        options_.scorer==LayerwisePrefillScorer::Lift,files);
 }
 
 LayerwiseOutputPressure::LayerwiseOutputPressure(SessionIdentity session,std::vector<uint32_t> layers,
@@ -561,9 +640,10 @@ std::vector<LayerwisePressureChoice> LayerwiseOutputPressure::select(const Layer
     const auto& config=prefill.options();
     if (!(fallback.session==session_) || fallback.layers.size()!=layers_.size())
         fail(MemoryErrorCode::Stale,"foreign output Pressure prefill fallback");
-    if (std::tie(config.block_tokens,config.select_tokens,config.reserve_tokens,config.interval,config.stride,config.half_life,config.scorer)!=
+    if (std::tie(config.block_tokens,config.select_tokens,config.reserve_tokens,config.interval,config.stride,config.half_life,config.scorer,config.competitive_tokens,config.indexer_half_life)!=
         std::tie(prefill_options_.block_tokens,prefill_options_.select_tokens,prefill_options_.reserve_tokens,
-                 prefill_options_.interval,prefill_options_.stride,prefill_options_.half_life,prefill_options_.scorer))
+                 prefill_options_.interval,prefill_options_.stride,prefill_options_.half_life,prefill_options_.scorer,
+                 prefill_options_.competitive_tokens,prefill_options_.indexer_half_life))
         fail(MemoryErrorCode::InvalidPlan,"output Pressure fallback has another sampling policy");
     auto seed=fallback;
     std::vector<bool> output(layers_.size(),false);

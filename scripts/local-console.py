@@ -62,10 +62,11 @@ from launcher.config import (SPECULATIVE_PROFILES, DEFAULTS, ENGINE_DEFAULTS,
     STRINGS, INTEGERS, BOOLEANS, DECIMALS, NATIVE, NATIVE_SWITCHES, NATIVE_CHOICES, NATIVE_OUTPUT_FILES,
     without_secrets, normalize)
 from launcher.keep_bands import apply_worker_keep_compat, minimum_budget_for_keep_bands
+from launcher.recall import PIN_FLAGS, pin_config, pin_settings
 from launcher.plan import build_plan, capabilities as launcher_capabilities, scoring_settings
 from launcher.export import export_profile, read_revision
 from launcher.worker import (require_launch_features, strategy_profile,
-    supports_inkling_fp8, supports_inkling_q8, supports_vision_overlay)
+    supports_inkling_fp8, supports_inkling_q4, supports_inkling_q8, supports_qwen4_nvfp4, supports_qwen4_sealkv, supports_vision_overlay)
 
 
 def private_log(path, *, truncate=False):
@@ -331,20 +332,28 @@ class Controller:
                 match = re.fullmatch(r"I chat: a request naming no reasoning_effort renders as '([a-z]+)', the template's own default \(--reasoning-effort sets another\)", line.strip())
                 if match:
                     self.radiance_template_observation = (self.instance, match[1])
-            for marker in ('KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
+            for marker in ('KVMEM_QUERY_AGGREGATION ', 'KVMEM_SCORING ', 'KVMEM_LIMITS ', 'KVMEM_BLOCKS ', 'KVMEM_KEEP ', 'KVMEM_RECALL ', 'KVMEM_RECALL_STRATEGY ', 'KVMEM_CHECKPOINT_RETENTION ', 'KVMEM_LAYERWISE_STAGING ', 'INFO '):
                 if marker not in line:
                     continue
                 if marker == 'INFO ' and 'recall_strategy=layerwise' not in line:
                     continue
                 for key, value in re.findall(r'(\w+)=([^\s]+)', line.split(marker, 1)[1]):
                     key = {'recall_strategy': 'strategy', 'current_layer_query': 'current_layer_q'}.get(key, key)
+                    if marker == 'KVMEM_QUERY_AGGREGATION ' and key == 'peak_percent':
+                        key = 'query_peak_percent'
                     if marker == 'KVMEM_CHECKPOINT_RETENTION ' and key == 'target':
                         key = 'checkpoint_target'
                     if key.startswith('layerwise_'):
                         key = key.removeprefix('layerwise_')
-                    if key in {'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
+                    if key == 'pin_cap' and value == 'unlimited':
                         self.observed_scoring[key] = value
-                    elif key in {'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
+                    elif key in {'query_peak_percent', 'indexer_half_life', 'pin_edit_steps', 'pin_reread_steps',
+                                 'pin_read_steps', 'pin_ratio_ppm', 'pin_cap'}:
+                        if re.fullmatch(r'[0-9]{1,10}', value):
+                            self.observed_scoring[key] = int(value)
+                    elif key in {'query_scorer', 'prefill_scorer', 'scorer', 'agg', 'strategy', 'mtp_history', 'position_policy', 'native_draft_kind', 'sink_source', 'recent_source'}:
+                        self.observed_scoring[key] = value
+                    elif key in {'pins_enabled', 'lrfu', 'current_layer_q', 'query_replay', 'sample_thinking'} and value in ('0', '1'):
                         self.observed_scoring[key] = value == '1'
                     elif key in {'lambda', 'top_frac', 'graph_alpha'}:
                         self.observed_scoring[key] = float(value)
@@ -542,6 +551,8 @@ class Controller:
             native_argv = result.get('native_argv', argv)
             probe_env = result.get('environment') if params['Backend'] == 'polystrata' else None
             result['worker'] = self.worker_capabilities(native_argv[0], params['Backend'], probe_env)
+            if params['Backend'] == 'polystrata':
+                result['worker']['gpu_backend'] = result.get('gpu_backend')
             require_launch_features(result['worker'], result.get('effective_parameters', params))
             apply_worker_keep_compat(result, result['worker'])
             native_argv = result.get('native_argv', result['argv'])
@@ -553,6 +564,11 @@ class Controller:
                 if '--kvmem-block-tokens' not in native_argv or int(native_argv[native_argv.index('--kvmem-block-tokens') + 1]) != block:
                     raise ValueError('PolyStrata BlockTokens differs from the native launch plan')
                 result['resolved_scoring']['block_tokens'] = block
+                if PIN_FLAGS.keys() & params.keys():
+                    pins = pin_config(params)
+                    if result.get('kvmem_working_set') != (vars(pins) if pins.enabled else None):
+                        raise ValueError('PolyStrata frontend working-set policy differs from the launch configuration')
+                    result['resolved_scoring'].update(pin_settings(params))
             return result
         finally:
             Path(name).unlink(missing_ok=True)
@@ -717,6 +733,8 @@ class Controller:
             extensions = ()
         elif mode == 'template':
             extensions = ('.jinja', '.j2', '.txt')
+        elif mode == 'draft' and backend == 'polystrata':
+            extensions = ('.gguf', '.safetensors')
         elif mode in ('draft', 'mmproj'):
             extensions = ('.gguf',)
         elif backend == 'radiance':
@@ -1046,8 +1064,9 @@ class Controller:
                 'metadata_bytes', 'activation_metadata_bytes'}.issubset(self.observed_scoring)
             result['scoring_confirmed'] = bool(planned and complete and all(
                 key in self.observed_scoring and self.observed_scoring[key] == value for key, value in planned.items()))
-            result['scoring_mismatch'] = bool(planned and complete and set(planned).issubset(self.observed_scoring)
-                                              and not result['scoring_confirmed'])
+            # A disabled policy reports only pins_enabled, never its individual windows.
+            result['scoring_mismatch'] = bool(planned and complete and any(
+                key in self.observed_scoring and self.observed_scoring[key] != value for key, value in planned.items()))
             if running and self.active and (not service or service['worker_matches']):
                 port = self.active['parameters'].get('Port', 18200)
                 result['url'] = f'http://127.0.0.1:{port}'
@@ -1298,7 +1317,32 @@ class Controller:
                 except (OSError, ValueError):
                     worker = {}
                     probed = False
-                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0')):
+                if arch == 'qwen4exp':
+                    for fmt in ('sk4v4', 'sk4v2'):
+                        if supports_qwen4_sealkv(worker, fmt) and not parameters.get('RocmPath'):
+                            continue
+                        if fmt in model.get('kv_types', []):
+                            model['kv_types'].remove(fmt)
+                        if parameters.get('KvType') == fmt:
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                                'zh': '请使用支持 SealKV 服务模式的 Qwen4 CUDA 后端（SM80+）',
+                                'en': 'Select a Qwen4 CUDA worker with SealKV serving support (SM80+).',
+                                'detail': fmt,
+                            })
+                if arch == 'qwen4exp' and not supports_qwen4_nvfp4(worker):
+                    if 'nvfp4' in model.get('kv_types', []):
+                        model['kv_types'].remove('nvfp4')
+                    if parameters.get('KvType') == 'nvfp4':
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
+                            'zh': '当前后端未声明支持 Qwen4 NVFP4 KV，请使用 CUDA 版本（SM80+）',
+                            'en': 'This worker does not advertise Qwen4 NVFP4 KV. Use a CUDA build (SM80+).',
+                            'detail': 'qwen4exp: nvfp4',
+                        })
+                if arch in ('inkling2_loop', 'inkling2') and any(k in model.get('kv_types', []) for k in ('fp8', 'q8_0', 'q4_0')):
                     multi_session = max(parameters.get('Concurrency', 1), parameters.get('RetainedSessions', 1)) > 1
                     drafting = bool(parameters.get('DraftModel') or
                                     parameters.get('SpeculativeMode', 'none') != 'none' or
@@ -1322,6 +1366,15 @@ class Controller:
                             'zh': '当前后端程序不支持 Inkling 多会话，可切换为单会话或更新后端程序',
                             'en': 'This worker does not support Inkling multi-session. Switch to single session or update the worker.',
                             'fix': 'single_session',
+                        })
+                    if (drafting and model.get('dspark_quantized') and worker.get('inkling2_dspark') is True
+                            and worker.get('inkling2_dspark_q8') is not True):
+                        report.update(status='blocked', can_start=False)
+                        report['checks'].append({
+                            'code': 'inkling_dspark_q8_worker', 'layer': 'worker', 'status': 'error',
+                            'zh': '请更新后端程序以支持此 Inkling dSpark GGUF 的量化张量',
+                            'en': 'Update the worker for the quantized tensors in this Inkling dSpark GGUF.',
+                            'fix': 'disable_speculative',
                         })
                     if worker.get('inkling2_dspark') is not True:
                         report['features']['mtp'] = 'unsupported'
@@ -1348,6 +1401,14 @@ class Controller:
                             report['checks'].append({
                                 'code': 'inkling_fp8_worker', 'layer': 'worker', 'status': 'error',
                                 'zh': '当前后端程序不支持 Inkling FP8 KV', 'en': 'Worker does not support Inkling FP8 KV',
+                            })
+                    if 'q4_0' in model.get('kv_types', []) and not supports_inkling_q4(worker):
+                        model['kv_types'].remove('q4_0')
+                        if parameters.get('KvType') == 'q4_0':
+                            report.update(status='blocked', can_start=False)
+                            report['checks'].append({
+                                'code': 'inkling_q4_worker', 'layer': 'worker', 'status': 'error',
+                                'zh': '当前后端程序不支持 Inkling Q4_0 KV', 'en': 'Worker does not support Inkling Q4_0 KV',
                             })
                     if 'q8_0' in model.get('kv_types', []) and not supports_inkling_q8(worker):
                         model['kv_types'].remove('q8_0')
@@ -1376,13 +1437,22 @@ class Controller:
                                 model['kv_types'] = [k for k in model['kv_types'] if k in declared_kv]
                             selected_kv = parameters.get('KvType', 'f16')
                             existing_codes = {c.get('code') for c in report['checks']}
-                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q8_worker', 'poly_kv'} & existing_codes):
+                            if selected_kv not in declared_kv and not ({'inkling_fp8_worker', 'inkling_q4_worker', 'inkling_q8_worker', 'poly_kv', 'poly_worker_kv'} & existing_codes):
                                 report.update(status='blocked', can_start=False)
                                 report['checks'].append({
                                     'code': 'poly_worker_kv', 'layer': 'worker', 'status': 'error',
                                     'zh': '当前后端程序不支持此模型所选 KV 格式',
                                     'en': 'This worker does not support the selected KV format for this model',
                                     'detail': f'{arch}: {", ".join(map(str, declared_kv))}',
+                                })
+                        if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is not True:
+                            report['features']['dflash2'] = 'unsupported'
+                            if parameters.get('SpeculativeMode') == 'dflash2':
+                                report['checks'].append({
+                                    'code': 'poly_dflash2_worker', 'layer': 'worker', 'status': 'error',
+                                    'zh': '当前 PolyStrata worker 不支持 Qwen4 DFlash2，请选择新版 CUDA worker',
+                                    'en': 'Select a CUDA worker with managed Qwen4 DFlash2 support.',
+                                    'detail': 'qwen4_dflash2', 'fix': 'disable_speculative',
                                 })
                         if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is not True:
                             if report['features'].get('dmtp') == 'present':
@@ -1402,6 +1472,8 @@ class Controller:
                             summary.append('KV: ' + ', '.join(model['kv_types']))
                         if arch == 'qwen4exp' and worker.get('qwen4_dmtp') is True:
                             summary.append('DMTP')
+                        if arch == 'qwen4exp' and worker.get('qwen4_dflash2') is True:
+                            summary.append('DFlash2')
                         if arch in ('inkling2_loop', 'inkling2'):
                             caps_list = [name for flag, name in (
                                 ('inkling2_vision', 'vision'),
@@ -2092,7 +2164,7 @@ def console_host(value):
 
 def console_url(host, port, language='zh-CN'):
     address = '127.0.0.1' if host == '0.0.0.0' else host
-    return f'http://{address}:{port}/monitor/' + ('?lang=en' if language == 'en' else '')
+    return f'http://{address}:{port}/monitor/?lang={language}'
 
 
 def choose_console_address(host, port, language='zh-CN'):
@@ -2196,7 +2268,7 @@ def main():
                         help='prefer a worker shipped inside this installation over saved external paths')
     parser.add_argument('--prompt-port', action='store_true', help='ask for another console port when unavailable')
     parser.add_argument('--language', choices=('zh-CN', 'en'), default='zh-CN',
-                        help='startup message language; en also opens the UI in English')
+                        help='startup message and browser UI language')
     args = parser.parse_args()
     if args.prompt_address:
         address = choose_console_address(args.host, args.port, args.language)
