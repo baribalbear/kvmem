@@ -139,6 +139,11 @@ runs:
         $vcpkg = Join-Path $env:GITHUB_WORKSPACE '.vcpkg'
         & "$vcpkg\bootstrap-vcpkg.bat" -disableMetrics
         if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+        # NInfer pins its media sources (cmake/MediaSources.cmake: FFmpeg, dav1d, mbedtls) and its
+        # configure needs the archives in third_party/media-sources. This is what
+        # scripts/fetch-media-sources.sh runs, without bash; it checks each archive's SHA-256.
+        cmake "-DNINFER_MEDIA_SOURCES_DIR=$PWD/third_party/media-sources" -P cmake/FetchMediaSources.cmake
+        if ($LASTEXITCODE -ne 0) { throw 'NInfer media source fetch failed' }
         # kvmem's worker options (scripts/windows/build-backends.ps1): a standalone ninfer-serve.exe
         # with its DLLs beside it, which scripts/windows/package-backends.ps1 packages. The object
         # shards also compile ninfer and ninfer_bench, so benchmarks stay on.
